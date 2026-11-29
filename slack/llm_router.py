@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
@@ -16,6 +17,7 @@ from tool_rag_router import MCP_TOOL_REGISTRY, retrieve_top_tools
 
 VALID_TOOLS = {item["tool"] for item in MCP_TOOL_REGISTRY} | {"none"}
 _LAST_USED_MODEL: Optional[str] = None
+_GROQ_COOLDOWN_UNTIL: float = 0.0
 
 
 def get_last_used_model() -> Optional[str]:
@@ -90,9 +92,18 @@ def is_ollama_enabled() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
+def _default_prefer_local() -> bool:
+    raw = (os.getenv("PREFER_LOCAL_LLM") or "true").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
 def _is_excluded_model(model_name: str) -> bool:
     low = (model_name or "").strip().lower()
     return not low or low.startswith("qwen") or "/qwen" in low
+
+
+def _is_excluded_groq_model(model_name: str) -> bool:
+    return _is_excluded_model(model_name)
 
 
 def get_groq_models() -> List[str]:
@@ -116,6 +127,52 @@ def get_groq_models() -> List[str]:
             m for m in candidates if m and not _is_excluded_model(m)
         )
     )
+
+
+def _groq_cooldown_seconds() -> float:
+    raw = (os.getenv("GROQ_COOLDOWN_SEC") or "60").strip()
+    try:
+        val = float(raw)
+        return max(5.0, min(val, 600.0))
+    except Exception:
+        return 60.0
+
+
+def _groq_step_delay_seconds() -> float:
+    raw = (os.getenv("GROQ_STEP_DELAY_SEC") or "1.0").strip()
+    try:
+        val = float(raw)
+        return max(0.0, min(val, 15.0))
+    except Exception:
+        return 1.0
+
+
+def _is_groq_in_cooldown(now: Optional[float] = None) -> bool:
+    current = time.monotonic() if now is None else now
+    return current < _GROQ_COOLDOWN_UNTIL
+
+
+def _trip_groq_cooldown(reason: str = "") -> None:
+    global _GROQ_COOLDOWN_UNTIL
+    cd_sec = _groq_cooldown_seconds()
+    _GROQ_COOLDOWN_UNTIL = time.monotonic() + cd_sec
+    print(
+        f"[i] Groq 한도/429 감지 -> {cd_sec:.0f}초간 Groq 일시 중단 후 로컬 우선 전환"
+        f"{f' ({reason})' if reason else ''}",
+        file=sys.stderr,
+    )
+
+
+def _is_rate_limit_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return (
+        "429" in msg
+        or "rate_limit" in msg
+        or "rate limit" in msg
+        or "tokens per minute" in msg
+        or "too many requests" in msg
+    )
+
 
 def _is_ollama_model_available(
     model_name: str, base_url: str, timeout: float = 1.5
@@ -145,11 +202,18 @@ def invoke_llm_with_meta(
     messages: List[BaseMessage],
     temperature: float = 0.0,
     max_tokens: int = 600,
-    prefer_local: bool = False,
+    prefer_local: Optional[bool] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     global _LAST_USED_MODEL
+    use_local_first = (
+        _default_prefer_local() if prefer_local is None else bool(prefer_local)
+    )
     groq_api_key = (os.getenv("GROQ_API_KEY") or "").strip()
     groq_models = get_groq_models()
+    step_delay = _groq_step_delay_seconds()
+    safe_max_tokens = min(
+        max_tokens if max_tokens and max_tokens > 0 else 600, 800
+    )
 
     ollama_enabled = is_ollama_enabled()
     ollama_model = (os.getenv("OLLAMA_MODEL") or "gemma3:4b").strip()
@@ -160,25 +224,48 @@ def invoke_llm_with_meta(
     def _run_groq() -> Tuple[Optional[str], Optional[str]]:
         if not groq_api_key:
             return None, None
-        for model_name in groq_models:
+        if _is_groq_in_cooldown():
+            remain = max(0.0, _GROQ_COOLDOWN_UNTIL - time.monotonic())
+            print(
+                f"[i] Groq 쿨다운 중({remain:.0f}초 남음) -> Groq 호출 생략",
+                file=sys.stderr,
+            )
+            return None, None
+
+        hit_rate_limit = False
+        for idx, model_name in enumerate(groq_models):
+            if _is_excluded_groq_model(model_name):
+                continue
+            if idx > 0 and step_delay > 0:
+                time.sleep(step_delay)
             try:
                 llm = ChatGroq(
                     model=model_name,
                     api_key=groq_api_key,
                     temperature=temperature,
-                    max_tokens=max_tokens,
+                    max_tokens=safe_max_tokens,
+                    max_retries=0,
                 )
                 resp = llm.invoke(messages)
                 content = (
                     resp.content
                     if isinstance(resp.content, str)
                     else str(resp.content)
-                )
-                label = f"groq:{model_name}"
-                _LAST_USED_MODEL = label
-                return content, label
+                ).strip()
+                if content:
+                    label = f"groq:{model_name}"
+                    _LAST_USED_MODEL = label
+                    return content, label
             except Exception as e:
-                print(f"[!] Groq({model_name}) 호출 실패: {e}", file=sys.stderr)
+                print(
+                    f"[!] Groq({model_name}) 호출 실패: {e}",
+                    file=sys.stderr,
+                )
+                if _is_rate_limit_error(e):
+                    hit_rate_limit = True
+
+        if hit_rate_limit:
+            _trip_groq_cooldown("429/rate_limit")
         return None, None
 
     def _run_ollama() -> Tuple[Optional[str], Optional[str]]:
@@ -201,15 +288,20 @@ def invoke_llm_with_meta(
                 resp.content
                 if isinstance(resp.content, str)
                 else str(resp.content)
-            )
-            label = f"ollama:{ollama_model}"
-            _LAST_USED_MODEL = label
-            return content, label
+            ).strip()
+            if content:
+                label = f"ollama:{ollama_model}"
+                _LAST_USED_MODEL = label
+                return content, label
+            return None, None
         except Exception as e:
-            print(f"[!] Ollama({ollama_model}) 호출 실패: {e}", file=sys.stderr)
+            print(
+                f"[!] Ollama({ollama_model}) 호출 실패: {e}",
+                file=sys.stderr,
+            )
             return None, None
 
-    if prefer_local:
+    if use_local_first:
         text, label = _run_ollama()
         if text is not None:
             return text, label
@@ -225,7 +317,7 @@ def invoke_llm_with_fallback(
     messages: List[BaseMessage],
     temperature: float = 0.0,
     max_tokens: int = 600,
-    prefer_local: bool = False,
+    prefer_local: Optional[bool] = None,
 ) -> Optional[str]:
     text, _ = invoke_llm_with_meta(
         messages=messages,
@@ -268,7 +360,7 @@ class RouterChatRunnable(Runnable[Any, AIMessage]):
         self,
         temperature: float = 0.0,
         max_tokens: int = 600,
-        prefer_local: bool = False,
+        prefer_local: Optional[bool] = None,
     ):
         super().__init__()
         self.temperature = temperature
@@ -294,11 +386,12 @@ class RouterChatRunnable(Runnable[Any, AIMessage]):
                 "max_tokens", configurable.get("max_tokens", self.max_tokens)
             )
         )
-        pref_local = bool(
-            kwargs.get(
-                "prefer_local",
-                configurable.get("prefer_local", self.prefer_local),
-            )
+        raw_pref = kwargs.get(
+            "prefer_local",
+            configurable.get("prefer_local", self.prefer_local),
+        )
+        pref_local = (
+            _default_prefer_local() if raw_pref is None else bool(raw_pref)
         )
 
         messages = _coerce_to_messages(input)
@@ -329,7 +422,7 @@ class RouterChatRunnable(Runnable[Any, AIMessage]):
 def get_router_llm(
     temperature: float = 0.0,
     max_tokens: int = 600,
-    prefer_local: bool = False,
+    prefer_local: Optional[bool] = None,
 ) -> Runnable[Any, AIMessage]:
     return RouterChatRunnable(
         temperature=temperature,
