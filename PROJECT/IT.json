@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "topic": "IT",
   "created_at": "2026-11-28T20:22:35.808023",
-  "updated_at": "2026-11-28T23:16:21.040786",
+  "updated_at": "2026-11-29T11:46:21.388729",
   "records": [
     {
       "title": "IT 정책·규제에 대한 언론별 시각 비교",
@@ -241,6 +241,61 @@
       "slack": {
         "channel_id": "C0C5QEAQYBH",
         "thread_ts": "1795875381.134379"
+      }
+    },
+    {
+      "title": "IT 보안 사고 인과관계 분석",
+      "passage": "2026년 10월, 국내 대형 은행 A는 랜섬웨어 공격을 받아 고객 온라인 뱅킹 서비스가 48시간 동안 중단되었고, 일부 고객 개인정보가 외부에 유출되는 사고가 발생했다. 공격자는 은행 내부 시스템에 침투하기 위해 피싱 메일을 이용해 직원의 계정을 탈취했으며, 이후 취약한 원격 데스크톱 프로토콜(RDP) 설정을 악용해 내부 네트워크에 접근했다. 이 사건으로 은행은 약 200억 원의 직접 손실과 함께 신뢰도 하락, 금융감독원의 조사 및 과징금 부과라는 파급효과를 겪었다.",
+      "source_excerpts": [],
+      "questions": [
+        {
+          "number": 1,
+          "stem": "위 보안 사고에서 가장 직접적인 원인으로 작용한 행위는 무엇인가?",
+          "box_example": null,
+          "choices": [
+            "① 고객 비밀번호를 주기적으로 변경하지 않은 점",
+            "② 은행 서버에 최신 보안 패치를 적용하지 않은 점",
+            "③ 외부 공격자가 무차별 대입 공격을 시도한 점",
+            "④ 내부 직원이 보안 정책을 위반해 USB 저장매체를 사용한 점",
+            "⑤ 피싱 메일을 통해 직원 계정을 탈취한 점"
+          ],
+          "answer_indices": [
+            4
+          ],
+          "answer": "④ 내부 직원이 보안 정책을 위반해 USB 저장매체를 사용한 점",
+          "explanation": "사고 보고서에 따르면 공격자는 피싱 메일을 이용해 직원의 로그인 정보를 빼냈고, 이를 바탕으로 내부 시스템에 접근했다. 이 행위가 다른 모든 침투 단계의 전제 조건이 되었으므로 가장 직접적인 원인이다.",
+          "num_choices": 5,
+          "num_correct": 1,
+          "answer_index": 4
+        }
+      ],
+      "rubric": [
+        "피싱 메일을 통한 계정 탈취 행위를 정확히 식별했는가",
+        "다른 선택지와 비교하여 원인과 결과의 인과관계를 논리적으로 설명했는가"
+      ],
+      "is_essay": false,
+      "quiz_id": "quiz_fee1ff8cd5",
+      "topic": "IT",
+      "question_type": "csat_passage_set",
+      "source_display_limit": 2,
+      "derived_from": {
+        "quiz_id": "quiz_f15c94ecfd",
+        "topic": "IT",
+        "title": "IT 분석 과제"
+      },
+      "quality_report": {
+        "passed": true,
+        "score": 0.9,
+        "feedback": "기존 문제 기반 재탄생"
+      },
+      "langsmith": {
+        "project_name": "quiz-IT-143b",
+        "attempts": 1
+      },
+      "saved_at": "2026-11-29T11:46:21.388729",
+      "slack": {
+        "channel_id": "C0C5QEAQYBH",
+        "thread_ts": "1795920381.368059"
       }
     }
   ]

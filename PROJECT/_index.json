@@ -89,6 +89,36 @@
       "topic": "ai",
       "file": "ai.json",
       "channel_id": "C0C5QEAQYBH"
+    },
+    "1795915588.961829": {
+      "quiz_id": "quiz_8470ebb958",
+      "topic": "AI",
+      "file": "AI.json",
+      "channel_id": "C0C5QEAQYBH"
+    },
+    "1795917120.398019": {
+      "quiz_id": "quiz_23096cc36e",
+      "topic": "IT 보안 사고",
+      "file": "IT_보안_사고.json",
+      "channel_id": "C0C5QEAQYBH"
+    },
+    "1795920381.368059": {
+      "quiz_id": "quiz_fee1ff8cd5",
+      "topic": "IT",
+      "file": "IT.json",
+      "channel_id": "C0C5QEAQYBH"
+    },
+    "1795920444.570969": {
+      "quiz_id": "quiz_fa732c0679",
+      "topic": "AI",
+      "file": "AI.json",
+      "channel_id": "C0C5QEAQYBH"
+    },
+    "1795920632.658639": {
+      "quiz_id": "quiz_2612159cf5",
+      "topic": "AI",
+      "file": "AI.json",
+      "channel_id": "C0C5QEAQYBH"
     }
   },
   "quizzes": {
@@ -199,6 +229,36 @@
       "file": "ai.json",
       "question_type": "csat_passage_set",
       "langsmith_project": "quiz-ai-6d12"
+    },
+    "quiz_8470ebb958": {
+      "topic": "AI",
+      "file": "AI.json",
+      "question_type": "csat_passage_set",
+      "langsmith_project": "quiz-AI-7e0a"
+    },
+    "quiz_23096cc36e": {
+      "topic": "IT 보안 사고",
+      "file": "IT_보안_사고.json",
+      "question_type": "csat_passage_set",
+      "langsmith_project": "quiz-IT_보안_사고-05a4"
+    },
+    "quiz_fee1ff8cd5": {
+      "topic": "IT",
+      "file": "IT.json",
+      "question_type": "csat_passage_set",
+      "langsmith_project": "quiz-IT-143b"
+    },
+    "quiz_fa732c0679": {
+      "topic": "AI",
+      "file": "AI.json",
+      "question_type": "csat_passage_set",
+      "langsmith_project": "quiz-AI-7e0a"
+    },
+    "quiz_2612159cf5": {
+      "topic": "AI",
+      "file": "AI.json",
+      "question_type": "multi_perspective",
+      "langsmith_project": "quiz-AI-7e0a"
     }
   }
 }

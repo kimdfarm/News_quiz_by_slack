@@ -43,6 +43,83 @@ _QUIZ_AXES: List[Dict[str, str]] = [
     },
 ]
 
+_KOREAN_ONLY_RULE = (
+    "언어 규칙: 모든 출력(제목, 지문, 문항 stem, 선택지 choices, 정답,"
+    " 해설, 채점 기준)은 반드시 자연스러운 한국어로만 작성하세요. 영어"
+    " 문장이나 영문 선지로 출력하지 마세요(고유명사·약어만 예외)."
+)
+
+
+def _pick_random_answer_indices(num_choices: int, num_correct: int) -> List[int]:
+  """1~N 범위에서 M개의 목표 정답 번호를 무작위로 선택합니다."""
+  n_cnt = max(2, int(num_choices or 5))
+  m_cnt = max(1, min(int(num_correct or 1), n_cnt - 1))
+  return sorted(random.sample(range(1, n_cnt + 1), m_cnt))
+
+
+def _is_mostly_english_text(text: str) -> bool:
+  """한글이 거의 없고 영문 알파벳 위주로 작성된 문자열인지 판별합니다."""
+  s = str(text or "").strip()
+  if not s:
+    return False
+  hangul_cnt = len(re.findall(r"[가-힣]", s))
+  alpha_cnt = len(re.findall(r"[A-Za-z]", s))
+  return hangul_cnt < 3 and alpha_cnt >= 15
+
+
+def _ensure_korean_question_and_choices(
+    first_q: Dict[str, Any],
+    passage: str,
+    topic: str,
+    allow_choices: bool,
+    llm_call_fn: Callable[[str, int], Optional[str]],
+) -> Dict[str, Any]:
+  """문항/선택지/해설이 영어로 생성된 경우 한국어로 보정합니다."""
+  q = dict(first_q)
+  stem = str(q.get("stem") or "")
+  choices = list(q.get("choices") or [])
+  explanation = str(q.get("explanation") or "")
+
+  needs_ko = _is_mostly_english_text(stem) or _is_mostly_english_text(
+      explanation
+  )
+  if allow_choices and not needs_ko:
+    needs_ko = any(_is_mostly_english_text(c) for c in choices)
+
+  if not needs_ko:
+    return q
+
+  payload = {
+      "stem": stem,
+      "choices": choices if allow_choices else [],
+      "explanation": explanation,
+  }
+  prompt = (
+      "다음 퀴즈 문항/선택지/해설이 영어나 외국어로 작성되었습니다. "
+      "아래 지문과 주제에 맞춰 모든 항목을 자연스러운 한국어로 번역·재작성하세요.\n"
+      "선지 앞의 ①, ②, ③, ④, ⑤ 기호와 개수는 그대로 유지하세요.\n"
+      "JSON만 출력하세요.\n"
+      f"주제: {topic}\n"
+      f"지문: {passage[:1200]}\n"
+      f"원본: {json.dumps(payload, ensure_ascii=False)}\n\n"
+      '출력 형식: {"stem": "한국어 문항", "choices": ["① ..."],'
+      ' "explanation": "한국어 해설"}'
+  )
+  parsed = _extract_json_obj(llm_call_fn(prompt, 1200)) or {}
+  if parsed.get("stem") and not _is_mostly_english_text(parsed["stem"]):
+    q["stem"] = str(parsed["stem"]).strip()
+  if (
+      allow_choices
+      and isinstance(parsed.get("choices"), list)
+      and parsed["choices"]
+  ):
+    q["choices"] = parsed["choices"]
+  if parsed.get("explanation") and not _is_mostly_english_text(
+      parsed["explanation"]
+  ):
+    q["explanation"] = str(parsed["explanation"]).strip()
+  return q
+
 
 def _wants_multiple_choice(user_text: str) -> bool:
   t = (user_text or "").strip()
@@ -149,7 +226,9 @@ def _parse_n_m_via_plugin(
   csat_spec = get_quiz_type_spec("csat_passage_set")
   active_spec = spec if (spec and callable(spec.get("parse_n_m"))) else csat_spec
   max_n = int(
-      (spec or {}).get("max_choices") or csat_spec.get("max_choices") or 10
+      (spec or {}).get("max_choices")
+      or csat_spec.get("max_choices")
+      or 10
   )
   parser = active_spec.get("parse_n_m")
   if callable(parser):
@@ -221,7 +300,7 @@ def _normalize_single_question_via_plugin(
           f" 설명({i + 1})"
           for i in range(num_choices)
       ]
-      ans_idx_list = list(range(1, min(num_correct, num_choices) + 1))
+      ans_idx_list = _pick_random_answer_indices(num_choices, num_correct)
       first_q.update({
           "number": 1,
           "stem": (
@@ -666,6 +745,15 @@ def generate_and_save_quiz_with_graph(
           not bool(spec.get("allow_choices"))
       )
 
+    st_n, st_m = _clamp_choice_counts(
+        state.get("num_choices"),
+        state.get("num_correct"),
+        n_cnt,
+        m_cnt,
+        max_n,
+    )
+    target_indices = _pick_random_answer_indices(st_n, st_m)
+
     avail_cnt = len(articles)
     titles_preview = [
         f"{i + 1}. [{a.get('source') or a.get('press') or '언론'}] {a.get('title') or ''}"
@@ -681,6 +769,7 @@ def generate_and_save_quiz_with_graph(
 
     prompt = (
         "당신은 출제 전략을 설계하는 LangGraph 설계자입니다.\n"
+        f"{_KOREAN_ONLY_RULE}\n"
         "확보된 기사 수, 문제 유형, 그리고 이전 문제들과 차별화되는 출제 축을 반영해"
         " 반영할 기사 수(display_article_count)와 출제 각도(angle)를 JSON으로"
         " 결정하세요.\n"
@@ -718,6 +807,7 @@ def generate_and_save_quiz_with_graph(
             parsed.get("angle")
             or f"[{picked_axis['name']}] {picked_axis['guide']}"
         ),
+        "target_answer_indices": target_indices,
         "reasoning": str(
             parsed.get("reasoning")
             or f"{picked_axis['name']} 축을 활용해 기존 문항과 다른 논점을 설계"
@@ -741,6 +831,7 @@ def generate_and_save_quiz_with_graph(
     used_excerpts = state.get("used_excerpts_ctx") or ""
 
     prompt = (
+        f"{_KOREAN_ONLY_RULE}\n"
         f"주제 키워드: {state.get('keyword')}\n"
         f"출제 축 및 각도: {plan.get('axis', '')} / {plan.get('angle', '')}\n"
         f"임베딩 기반 글 전개 흐름: {flow_outline}\n"
@@ -800,6 +891,9 @@ def generate_and_save_quiz_with_graph(
         m_cnt,
         max_n,
     )
+    target_indices = plan.get("target_answer_indices") or _pick_random_answer_indices(
+        st_n, st_m
+    )
     prev_feedback = (state.get("quality_report") or {}).get("feedback") or ""
     extra_rule = state.get("llm_rule") or ""
     rubric_list = state.get("custom_rubric") or DEFAULT_RUBRIC
@@ -811,19 +905,19 @@ def generate_and_save_quiz_with_graph(
 
     if is_essay:
       q_rule = (
-          "서술형 1문항을 출제하세요. 단순 요약이 아닌 관점 비교·한계"
-          " 비판·논증형 문항(stem)과 "
+          "서술형 1문항을 한국어로 출제하세요. 단순 요약이 아닌 관점"
+          " 비교·한계 비판·논증형 문항(stem)과 "
           "모범 답안 요지(answer), 해설(explanation), 채점 기준(rubric)을"
           " 작성하세요."
       )
     else:
       q_rule = (
-          f"객관식 1문항의 질문 문장(stem)만 작성하세요. "
+          f"객관식 1문항의 질문 문장(stem)만 한국어로 작성하세요. "
           "stem에는 배경 지문 내용을 다시 쓰거나 '1. ... 2. ...' / '① ... ②"
           " ...' 형태의 선택지를 절대 포함하지 마세요. "
-          f"정답 번호 배열(answer_indices, 1~{st_n} 중 {st_m}개), "
-          "정답 요약(answer), 해설(explanation), 채점 기준(rubric)을"
-          " 작성하세요."
+          f"정답 번호 배열(answer_indices)은 반드시 {target_indices}로"
+          " 설정하고, 정답 요약(answer), 해설(explanation), 채점"
+          " 기준(rubric)을 작성하세요."
       )
 
     existing_section = (
@@ -840,6 +934,7 @@ def generate_and_save_quiz_with_graph(
     )
 
     prompt = (
+        f"{_KOREAN_ONLY_RULE}\n"
         f"주제 키워드: {state.get('keyword')}\n"
         f"문제 유형: {q_type} ({spec.get('label', q_type)})\n"
         f"사용자 요청: {state['user_text']}\n"
@@ -859,7 +954,7 @@ def generate_and_save_quiz_with_graph(
         "{\n"
         '  "stem": "문항",\n'
         '  "box_example": null,\n'
-        f'  "answer_indices": {[i for i in range(1, st_m + 1)]},\n'
+        f'  "answer_indices": {target_indices},\n'
         '  "answer": "정답 또는 모범 핵심 요지",\n'
         '  "explanation": "해설",\n'
         '  "rubric": ["채점 기준 1", "채점 기준 2"]\n'
@@ -879,7 +974,7 @@ def generate_and_save_quiz_with_graph(
 
     ans_indices = parsed.get("answer_indices")
     if not isinstance(ans_indices, list) or not ans_indices:
-      ans_indices = list(range(1, st_m + 1))
+      ans_indices = list(target_indices)
 
     prev_questions = draft.get("questions") or []
     prev_choices = (
@@ -897,6 +992,13 @@ def generate_and_save_quiz_with_graph(
         "answer": str(parsed.get("answer") or ""),
         "explanation": str(parsed.get("explanation") or ""),
     }
+    q_item = _ensure_korean_question_and_choices(
+        first_q=q_item,
+        passage=passage,
+        topic=str(state.get("keyword") or ""),
+        allow_choices=allow_choices,
+        llm_call_fn=llm_call_fn,
+    )
 
     rubric_out = parsed.get("rubric")
     if not isinstance(rubric_out, list) or not rubric_out:
@@ -920,6 +1022,9 @@ def generate_and_save_quiz_with_graph(
         n_cnt,
         m_cnt,
         max_n,
+    )
+    target_indices = plan.get("target_answer_indices") or _pick_random_answer_indices(
+        st_n, st_m
     )
 
     questions = list(draft.get("questions") or [])
@@ -955,21 +1060,21 @@ def generate_and_save_quiz_with_graph(
         normalized_essay["rag_warning"] = state["rag_feedback"]
       return {"draft_quiz": normalized_essay}
 
+    active_ans_indices = first_q.get("answer_indices") or list(target_indices)
     prev_feedback = (state.get("quality_report") or {}).get("feedback") or ""
     prompt = (
+        f"{_KOREAN_ONLY_RULE}\n"
         f"주제: {state.get('keyword')}\n"
         f"출제 축: {plan.get('axis', '')}\n"
         f"배경 지문:\n{draft.get('passage') or ''}\n\n"
         f"문항: {first_q.get('stem') or ''}\n"
-        "정답 번호(answer_indices):"
-        f" {first_q.get('answer_indices') or list(range(1, st_m + 1))}\n"
+        f"정답 번호(answer_indices): {active_ans_indices}\n"
         f"정답 요약: {first_q.get('answer') or ''}\n"
         f"해설: {first_q.get('explanation') or ''}\n\n"
-        f"객관식 선택지 {st_n}개를 작성하세요.\n"
-        f"- 총 {st_n}개 선택지 중 {st_m}개는 지문/해설에 부합하는 정답 선택지,"
-        " "
-        f"나머지 {st_n - st_m}개는 지문 내용이나 인과관계를 비튼 구체적 오답"
-        " 선택지로 작성하세요.\n"
+        f"객관식 선택지 {st_n}개를 반드시 한국어로 작성하세요.\n"
+        f"- {active_ans_indices}번 선택지는 지문/해설에 부합하는 정답"
+        " 선택지로 작성하고, 나머지 번호 선택지는 지문 사실·범위·인과관계를"
+        " 비튼 구체적 오답 선택지로 작성하세요.\n"
         "- 선택지끼리 표현이나 의미가 중복되지 않도록 각각 다른 논점·근거를"
         " 담으세요.\n"
         "- '오답 선택지 1', '선택지 2', '플레이스홀더' 같은 임시/예시 문구는"
@@ -982,7 +1087,7 @@ def generate_and_save_quiz_with_graph(
         + "\n반드시 아래 JSON 형식으로만 출력하세요:\n"
         "{\n"
         '  "choices": ["① 구체적 선택지 내용", "② 구체적 선택지 내용"],\n'
-        f'  "answer_indices": {[i for i in range(1, st_m + 1)]},\n'
+        f'  "answer_indices": {active_ans_indices},\n'
         '  "explanation": "선택지 정오 근거를 포함한 해설"\n'
         "}"
     )
@@ -996,8 +1101,18 @@ def generate_and_save_quiz_with_graph(
         "answer_indices"
     ]:
       first_q["answer_indices"] = parsed["answer_indices"]
+    else:
+      first_q["answer_indices"] = active_ans_indices
     if parsed.get("explanation"):
       first_q["explanation"] = str(parsed["explanation"])
+
+    first_q = _ensure_korean_question_and_choices(
+        first_q=first_q,
+        passage=str(draft.get("passage") or ""),
+        topic=str(state.get("keyword") or ""),
+        allow_choices=True,
+        llm_call_fn=llm_call_fn,
+    )
 
     draft["questions"] = [first_q]
     draft["is_essay"] = False
@@ -1038,6 +1153,21 @@ def generate_and_save_quiz_with_graph(
     first_q = q_list[0] if q_list and isinstance(q_list[0], dict) else {}
     stem_text = str(first_q.get("stem") or "").strip()
 
+    if _is_mostly_english_text(stem_text) or any(
+        _is_mostly_english_text(c) for c in (first_q.get("choices") or [])
+    ):
+      return {
+          "quality_report": {
+              "passed": False,
+              "score": 0.2,
+              "feedback": (
+                  "문항과 선택지가 영어로 작성되었습니다. 반드시 한국어로만"
+                  " 작성하세요."
+              ),
+          },
+          "retry_count": next_retry,
+      }
+
     too_sim, max_sim = is_too_similar_to_existing(
         candidate_text=stem_text,
         existing_texts=state.get("existing_stems") or [],
@@ -1076,6 +1206,7 @@ def generate_and_save_quiz_with_graph(
     judge_prompt = (
         "당신은 문항 논리 모순과 품질을 검증하는 심사관입니다. 0.0~1.0 점수와"
         " 판정을 JSON으로만 답하세요.\n"
+        f"{_KOREAN_ONLY_RULE}\n"
         f"요청 주제: {state['keyword']} | 유형: {q_type} |"
         f" is_essay: {quiz.get('is_essay')}\n"
         f"사용자 원문: {state['user_text']}\n"
@@ -1275,6 +1406,7 @@ def regenerate_quiz_from_record(
   n_cnt, m_cnt = _clamp_choice_counts(
       num_choices, num_correct, parsed_n, parsed_m, max_n
   )
+  target_indices = _pick_random_answer_indices(n_cnt, m_cnt)
 
   source_summary = {
       "title": source_quiz.get("title"),
@@ -1291,12 +1423,13 @@ def regenerate_quiz_from_record(
       else (
           f"반드시 객관식 1문항으로 재탄생시키세요. choices에 정확히 {n_cnt}개"
           " 선택지를 넣고, "
-          f"{m_cnt}개 정답(answer_indices)과 {n_cnt - m_cnt}개 오답 함정 및"
-          " 해설(explanation)을 작성하세요."
+          f"정답 번호(answer_indices)는 {target_indices}로 설정한 뒤"
+          " 정답/오답 선지와 해설(explanation)을 작성하세요."
       )
   )
 
   prompt = (
+      f"{_KOREAN_ONLY_RULE}\n"
       "기존 문제를 바탕으로 새로운 관점/형식의 퀴즈 1문항으로"
       " 재탄생시키세요. JSON만 출력하세요.\n"
       f"주제: {topic}\n"
@@ -1314,7 +1447,7 @@ def regenerate_quiz_from_record(
       '      "stem": "새 문항",\n'
       '      "box_example": null,\n'
       '      "choices": ["① 선택지1", "② 선택지2"],\n'
-      '      "answer_indices": [1],\n'
+      f'      "answer_indices": {target_indices},\n'
       '      "answer": "정답/핵심요지",\n'
       '      "explanation": "해설"\n'
       "    }\n"
@@ -1337,7 +1470,7 @@ def regenerate_quiz_from_record(
           ),
           "box_example": None,
           "choices": [],
-          "answer_indices": [1],
+          "answer_indices": target_indices,
           "answer": "핵심 쟁점과 타당한 근거 제시",
           "explanation": "기존 문제의 쟁점과 근거를 바탕으로 재구성",
       }],
@@ -1353,6 +1486,14 @@ def regenerate_quiz_from_record(
       num_correct=m_cnt,
       topic=topic,
   )
+  if parsed.get("questions"):
+    parsed["questions"][0] = _ensure_korean_question_and_choices(
+        first_q=parsed["questions"][0],
+        passage=str(parsed.get("passage") or ""),
+        topic=topic,
+        allow_choices=allow_choices,
+        llm_call_fn=llm_call_fn,
+    )
 
   parsed.update({
       "quiz_id": f"quiz_{uuid.uuid4().hex[:10]}",

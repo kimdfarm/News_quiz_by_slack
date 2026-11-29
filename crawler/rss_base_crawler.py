@@ -165,72 +165,47 @@ def _get_groq_model_queue() -> List[str]:
     return list(dict.fromkeys([primary] + fallbacks))
 
 
+from slack.llm_router import get_router_llm
+
+
 def _get_or_build_chain():
-    global _CACHED_CHAIN, _CACHED_CHAIN_LABEL
-    if _CACHED_CHAIN is not None:
-        return _CACHED_CHAIN, _CACHED_CHAIN_LABEL
-
-    parser = JsonOutputParser()
-    prompt = ChatPromptTemplate.from_messages([
-        (
-            "system",
-            "뉴스 기사 및 기자 관점 분석기입니다. 유효한 JSON만 출력하세요. "
-            "키: summary_facts(문자열), author_opinion(문자열), "
-            "stance_type('긍정'|'부정'|'비판'|'중립'), keywords(문자열 리스트, 최대 5개).",
-        ),
-        (
-            "human",
-            "제목: {title}\n"
-            "본문: {content}\n\n"
-            "1. summary_facts: 핵심 사실 요약(3문장 이내)\n"
-            "2. author_opinion: 기자 관점·전망·비판('기자는 ~평가한다' 같은 설명투 지양, 없으면 \"\")\n"
-            "3. stance_type: 긍정, 부정, 비판, 중립 중 1개\n"
-            "4. keywords: 핵심 키워드(최대 5개)\n"
-            "JSON 예시: {{\"summary_facts\":\"...\",\"author_opinion\":\"...\",\"stance_type\":\"중립\",\"keywords\":[\"...\"]}}",
-        ),
-    ])
-
-    groq_api_key = os.getenv("GROQ_API_KEY")
-    groq_max_tokens = int(os.getenv("GROQ_MAX_TOKENS", "700"))
-    use_ollama = os.getenv("USE_OLLAMA", "false").lower() == "true"
-
-    ollama_model_name = os.getenv("OLLAMA_MODEL", "gemma3:4b")
-    ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-
-    chains = []
-    labels = []
-
-    if groq_api_key:
-        for model_name in _get_groq_model_queue():
-            label = f"groq:{model_name}"
-            groq_llm = ChatGroq(
-                model=model_name,
-                api_key=groq_api_key,
-                temperature=0.1,
-                max_tokens=groq_max_tokens,
-            )
-            groq_chain = (prompt | groq_llm | parser).with_config({"run_name": label})
-            chains.append(_wrap_with_model_tracker(groq_chain, label))
-            labels.append(label)
-
-    if use_ollama:
-        ollama_llm = ChatOllama(model=ollama_model_name, base_url=ollama_base_url, temperature=0.1)
-        ollama_chain = (prompt | ollama_llm | parser).with_config({"run_name": f"ollama:{ollama_model_name}"})
-        chains.append(ollama_chain)
-        labels.append(f"ollama:{ollama_model_name}")
-
-    if not chains:
-        raise RuntimeError("GROQ_API_KEY가 설정되어 있지 않고 USE_OLLAMA=false 상태입니다.")
-
-    primary = chains[0]
-    if len(chains) > 1:
-        primary = primary.with_fallbacks(chains[1:])
-
-    _CACHED_CHAIN = primary
-    _CACHED_CHAIN_LABEL = " -> ".join(labels)
+  global _CACHED_CHAIN, _CACHED_CHAIN_LABEL
+  if _CACHED_CHAIN is not None:
     return _CACHED_CHAIN, _CACHED_CHAIN_LABEL
 
+  parser = JsonOutputParser()
+  prompt = ChatPromptTemplate.from_messages([
+      (
+          "system",
+          "뉴스 기사 및 기자 관점 분석기입니다. 유효한 JSON만 출력하세요. "
+          "키: summary_facts(문자열), author_opinion(문자열), "
+          "stance_type('긍정'|'부정'|'비판'|'중립'), keywords(문자열 리스트, 최대 5개).",
+      ),
+      (
+          "human",
+          "제목: {title}\n"
+          "본문: {content}\n\n"
+          "1. summary_facts: 핵심 사실 요약(3문장 이내)\n"
+          "2. author_opinion: 기자 관점·전망·비판('기자는 ~평가한다' 같은 설명투 지양, 없으면 \"\")\n"
+          "3. stance_type: 긍정, 부정, 비판, 중립 중 1개\n"
+          "4. keywords: 핵심 키워드(최대 5개)\n"
+          "JSON 예시: {{\"summary_facts\":\"...\",\"author_opinion\":\"...\",\"stance_type\":\"중립\",\"keywords\":[\"...\"]}}",
+      ),
+  ])
 
+  max_tokens = int(os.getenv("GROQ_MAX_TOKENS", "700"))
+  prefer_local = os.getenv("PREFER_LOCAL_LLM", "false").lower() == "true"
+
+  router_llm = get_router_llm(
+      temperature=0.1,
+      max_tokens=max_tokens,
+      prefer_local=prefer_local,
+  )
+
+  chain = (prompt | router_llm | parser).with_config({"run_name": "rss_article_chain"})
+  _CACHED_CHAIN = _wrap_with_model_tracker(chain, "llm_router")
+  _CACHED_CHAIN_LABEL = "llm_router"
+  return _CACHED_CHAIN, _CACHED_CHAIN_LABEL
 def get_existing_urls(urls: list) -> set:
     """여러 URL 중 이미 news_perspectives에 존재하는 URL 집합을 한 번의 쿼리로 반환합니다."""
     clean_urls = list({(u or "").strip() for u in (urls or []) if (u or "").strip()})

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
@@ -38,6 +39,24 @@ from storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_backend
 _ROOT_DIR = Path(__file__).resolve().parent.parent
 _PROJECT_DIR = str(_ROOT_DIR / "PROJECT")
 quiz_dbms = QuizProjectDBMS(base_dir=_PROJECT_DIR)
+
+_RECENT_SUBMISSIONS: Dict[str, float] = {}
+_DEDUP_WINDOW_SEC = 5.0
+
+
+def _is_duplicate_submission(dedup_key: str) -> bool:
+  """짧은 시간 내 동일 제출이 중복 수신되는 것을 막습니다."""
+  now = time.monotonic()
+  expired = [
+      k for k, ts in _RECENT_SUBMISSIONS.items() if now - ts > _DEDUP_WINDOW_SEC
+  ]
+  for k in expired:
+    _RECENT_SUBMISSIONS.pop(k, None)
+
+  if dedup_key in _RECENT_SUBMISSIONS:
+    return True
+  _RECENT_SUBMISSIONS[dedup_key] = now
+  return False
 
 
 def get_quiz_rag_faiss_dir() -> str:
@@ -255,6 +274,48 @@ def _extract_choice_numbers(user_answer: str, max_choices: int) -> List[int]:
   return sorted(found)
 
 
+def _generate_dynamic_mc_feedback(ctx: Dict[str, Any]) -> Optional[str]:
+  """사용자가 고른 선지와 정답 선지를 대조해 매번 동적인 맞춤형 해설을 한국어로 생성합니다."""
+  quiz_record: Dict[str, Any] = ctx.get("quiz_record") or {}
+  q: Dict[str, Any] = ctx.get("question") or {}
+  choices: List[str] = ctx.get("choices") or []
+  chosen_indices: List[int] = ctx.get("chosen_indices") or []
+  answer_indices: List[int] = ctx.get("answer_indices") or []
+  is_correct: bool = bool(ctx.get("is_correct"))
+
+  chosen_items = [
+      choices[i - 1] for i in chosen_indices if 1 <= i <= len(choices)
+  ]
+  answer_items = [
+      choices[i - 1] for i in answer_indices if 1 <= i <= len(choices)
+  ]
+
+  prompt = (
+      "당신은 한국어 객관식 퀴즈 채점 피드백 작성자입니다. 반드시 한국어로만"
+      " 답하세요.\n"
+      "사용자가 실제로 선택한 선지와 정답 선지를 지문 및 기본 해설에 근거해"
+      " 직접 대조하여, '당신이 선택한 ~는 ~한 이유 때문에 맞습니다/틀렸습니다'"
+      " 형태로 간결하고 정확하게 작성하세요.\n"
+      "'나머지 선택지는 ~' 같은 뭉뚱그린 표현은 쓰지 말고, 사용자가 고른"
+      " 선택지의 구체적 내용과 정답 근거를 바로 연결하세요.\n\n"
+      f"지문:\n{str(quiz_record.get('passage') or '')[:1400]}\n\n"
+      f"문항: {q.get('stem') or ''}\n"
+      f"전체 선택지: {json.dumps(choices, ensure_ascii=False)}\n"
+      f"사용자가 선택한 선지: {json.dumps(chosen_items, ensure_ascii=False)}\n"
+      f"정답 선지: {json.dumps(answer_items, ensure_ascii=False)}\n"
+      f"정답 여부: {'정답' if is_correct else '오답'}\n"
+      f"참고 해설: {q.get('explanation') or ''}\n\n"
+      "한국어 피드백 텍스트만 2~4문장으로 출력하세요:"
+  )
+  resp = invoke_llm_with_fallback(
+      messages=[HumanMessage(content=prompt)],
+      temperature=0.35,
+      max_tokens=450,
+      prefer_local=False,
+  )
+  return (resp or "").strip() or None
+
+
 def grade_multiple_choice_deterministic(
     quiz_record: Dict[str, Any],
     selected_indices: Optional[List[int]],
@@ -269,12 +330,21 @@ def grade_multiple_choice_deterministic(
       else csat_spec.get("grade_mc")
   )
   if callable(grader):
-    return grader(
-        quiz_record=quiz_record,
-        selected_indices=selected_indices,
-        raw_user_text=raw_user_text,
-        user_id=user_id,
-    )
+    try:
+      return grader(
+          quiz_record=quiz_record,
+          selected_indices=selected_indices,
+          raw_user_text=raw_user_text,
+          user_id=user_id,
+          dynamic_feedback_fn=_generate_dynamic_mc_feedback,
+      )
+    except TypeError:
+      return grader(
+          quiz_record=quiz_record,
+          selected_indices=selected_indices,
+          raw_user_text=raw_user_text,
+          user_id=user_id,
+      )
 
   q = (quiz_record.get("questions") or [{}])[0]
   choices = q.get("choices") or []
@@ -321,7 +391,8 @@ def _grade_thread_submission(
 
   rubric = quiz_record.get("rubric") or []
   prompt = (
-      "당신은 서술형 퀴즈 루브릭 채점관입니다. JSON으로만 답하세요.\n"
+      "당신은 한국어 서술형 퀴즈 루브릭 채점관입니다. 반드시 한국어로"
+      " JSON만 답하세요.\n"
       "중요 규칙: is_true가 false이면 reason에 절대 '정답입니다', '일치합니다'"
       " 같은 표현을 쓰지 마세요.\n"
       f"문항: {q.get('stem')}\n"
@@ -509,7 +580,8 @@ def _answer_quiz_rebuttal_with_context(
 
   evidence_json = _build_quiz_evidence_json(quiz_record)
   prompt = (
-      "당신은 퀴즈 출제자이자 비문학 논증 검토관입니다.\n"
+      "당신은 한국어 퀴즈 출제자이자 비문학 논증 검토관입니다. 반드시"
+      " 한국어로만 작성하세요.\n"
       "제공된 문제 JSON(지문, 문항, 선택지, 정답, 해설, 채점 기준, 기사 요약)만을"
       " 근거로 사용자의 반박이나 재질문을 논리적으로 분석하고 반박/재해석"
       " 응답을 작성하세요.\n\n"
@@ -581,6 +653,12 @@ def try_handle_quiz_thread_reply(
   extras_msg = _format_requested_quiz_extras(matched_quiz, answer_text)
   if extras_msg:
     say(text=extras_msg, thread_ts=thread_ts)
+    return True
+
+  dedup_key = (
+      f"thread:{str(thread_ts)}:{user_id or 'unknown'}:{answer_text.strip()}"
+  )
+  if _is_duplicate_submission(dedup_key):
     return True
 
   if _is_rebuttal_or_followup(answer_text):
@@ -898,6 +976,12 @@ def handle_quiz_ui_submit(body: Dict[str, Any], client: Any) -> None:
     )
     return
 
+  dedup_key = (
+      f"ui:{quiz_id or ''}:{str(thread_ts)}:{user_id}:{'|'.join(selected_values)}"
+  )
+  if _is_duplicate_submission(dedup_key):
+    return
+
   selected_indices: List[int] = []
   for val in selected_values:
     head = val.split("|", 1)[0]
@@ -1011,6 +1095,10 @@ def handle_quiz_essay_modal_submit(body: Dict[str, Any], client: Any) -> None:
     matched_quiz = quiz_dbms.get_by_thread(str(thread_ts))
 
   if not matched_quiz or not channel_id or not answer_text:
+    return
+
+  dedup_key = f"modal:{quiz_id}:{thread_ts}:{user_id}:{answer_text}"
+  if _is_duplicate_submission(dedup_key):
     return
 
   verdict_msg = _grade_thread_submission(
