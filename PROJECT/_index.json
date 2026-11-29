@@ -1,30 +1,18 @@
 {
   "threads": {
-    "1795958286.682959": {
-      "quiz_id": "quiz_ec20adeabf",
-      "topic": "AI",
-      "file": "AI.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795958546.991409": {
-      "quiz_id": "quiz_7be7113c6f",
-      "topic": "AI",
-      "file": "AI.json",
+    "1795965004.216719": {
+      "quiz_id": "quiz_4c7720e287",
+      "topic": "AI_자기개선과_인간_통제_위험",
+      "file": "AI_자기개선과_인간_통제_위험.json",
       "channel_id": "C0C5QEAQYBH"
     }
   },
   "quizzes": {
-    "quiz_ec20adeabf": {
-      "topic": "AI",
-      "file": "AI.json",
+    "quiz_4c7720e287": {
+      "topic": "AI_자기개선과_인간_통제_위험",
+      "file": "AI_자기개선과_인간_통제_위험.json",
       "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-b91b"
-    },
-    "quiz_7be7113c6f": {
-      "topic": "AI",
-      "file": "AI.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-b91b"
+      "langsmith_project": "quiz-AI-25e00592"
     }
   }
 }

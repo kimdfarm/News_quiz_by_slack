@@ -3,11 +3,14 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
-from langchain_core.messages import HumanMessage
 import urllib.request
+
+from langchain_core.messages import HumanMessage
+
 from QUIZ.hybrid_rag_store import (
     DEFAULT_COOKIE_RAG_FAISS_DIR,
     FAISSHybridRAGStore,
@@ -41,6 +44,10 @@ quiz_dbms = QuizProjectDBMS(base_dir=_PROJECT_DIR)
 
 _RECENT_SUBMISSIONS: Dict[str, float] = {}
 _DEDUP_WINDOW_SEC = 5.0
+
+_RECENT_QUIZ_GEN: Dict[str, float] = {}
+_QUIZ_GEN_DEDUP_SEC = 25.0
+_QUIZ_GEN_LOCK = threading.Lock()
 
 
 def _get_mcp_tools_fallback(mcp_tools: Any) -> Any:
@@ -76,6 +83,22 @@ def _is_duplicate_submission(dedup_key: str) -> bool:
     return False
 
 
+def _is_duplicate_quiz_generation(dedup_key: str) -> bool:
+    """Slack 이벤트 재전송 및 연타로 인한 퀴즈 중복 생성을 스레드 안전하게 차단합니다."""
+    with _QUIZ_GEN_LOCK:
+        now = time.monotonic()
+        expired = [
+            k for k, ts in _RECENT_QUIZ_GEN.items() if now - ts > _QUIZ_GEN_DEDUP_SEC
+        ]
+        for k in expired:
+            _RECENT_QUIZ_GEN.pop(k, None)
+
+        if dedup_key in _RECENT_QUIZ_GEN:
+            return True
+        _RECENT_QUIZ_GEN[dedup_key] = now
+        return False
+
+
 def get_quiz_rag_faiss_dir() -> str:
     """FAISS 벡터 인덱스가 저장될 로컬 디렉터리 경로(기본: cookie/faiss_quiz_rag)를 반환합니다."""
     env_path = (
@@ -107,7 +130,7 @@ def _llm_for_quiz_graph(prompt: str, max_tokens: int) -> Optional[str]:
     return invoke_llm_with_fallback(
         messages=[HumanMessage(content=prompt)],
         temperature=0.3,
-        max_tokens=max_tokens,
+        max_tokens=max(3200, int(max_tokens or 3200)),
         prefer_local=prefer_local,
     )
 
@@ -139,6 +162,160 @@ def read_storage_mode() -> str:
         return "sqlite"
 
 
+def _normalize_article_url(art: Dict[str, Any]) -> Dict[str, Any]:
+    """기사 객체의 여러 URL 후보 키를 최상위 'url' 필드로 정규화합니다."""
+    if not isinstance(art, dict):
+        return art
+    meta = art.get("metadata") if isinstance(art.get("metadata"), dict) else {}
+    url_val = (
+        art.get("url")
+        or art.get("link")
+        or art.get("source_url")
+        or art.get("article_url")
+        or meta.get("url")
+        or meta.get("link")
+        or ""
+    )
+    clean_url = str(url_val).strip()
+    if clean_url and art.get("url") != clean_url:
+        copied = dict(art)
+        copied["url"] = clean_url
+        return copied
+    return art
+
+
+def _extract_urls_from_record(rec: Dict[str, Any]) -> List[str]:
+    """퀴즈 레코드 1건에 포함된 모든 출처 URL을 순서 유지 및 중복 제거하여 반환합니다."""
+    urls: List[str] = []
+    if not isinstance(rec, dict):
+        return urls
+
+    def _add(raw_u: Any) -> None:
+        u = str(raw_u or "").strip()
+        if u and u not in urls:
+            urls.append(u)
+
+    for key in ("source_urls", "used_urls", "urls"):
+        val = rec.get(key)
+        if isinstance(val, list):
+            for item in val:
+                _add(item)
+
+    for key in ("url", "link", "source_url", "article_url"):
+        _add(rec.get(key))
+
+    excerpts = rec.get("source_excerpts")
+    if isinstance(excerpts, list):
+        for ex in excerpts:
+            if isinstance(ex, dict):
+                for k in ("url", "link", "source_url", "article_url"):
+                    _add(ex.get(k))
+
+    return urls
+
+
+def collect_used_urls_from_project(project_dir: str = _PROJECT_DIR) -> set[str]:
+    """PROJECT/ 폴더의 기존 퀴즈 JSON(최상위 source_urls + 각 레코드)에서 사용된 URL을 모두 모읍니다."""
+    used_urls: set[str] = set()
+    base = Path(project_dir)
+    if not base.is_dir():
+        return used_urls
+
+    for fp in sorted(base.glob("*.json")):
+        if (
+            fp.name == "_index.json"
+            or fp.name.startswith("bundle_")
+            or fp.name.endswith(".tmp")
+        ):
+            continue
+        try:
+            with open(fp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+
+        if isinstance(data, dict):
+            top_urls = data.get("source_urls")
+            if isinstance(top_urls, list):
+                for u in top_urls:
+                    u_clean = str(u or "").strip()
+                    if u_clean:
+                        used_urls.add(u_clean)
+
+        recs = (
+            data.get("records")
+            if isinstance(data, dict) and isinstance(data.get("records"), list)
+            else data.get("quizzes")
+            if isinstance(data, dict) and isinstance(data.get("quizzes"), list)
+            else data
+            if isinstance(data, list)
+            else []
+        )
+        for rec in recs:
+            used_urls.update(_extract_urls_from_record(rec))
+
+    return used_urls
+
+
+def _filter_unused_articles(
+    articles: List[Dict[str, Any]],
+    excluded_urls: set[str],
+) -> List[Dict[str, Any]]:
+    if not excluded_urls:
+        return articles
+
+    filtered: List[Dict[str, Any]] = []
+    for art in articles or []:
+        if not isinstance(art, dict):
+            continue
+        norm_art = _normalize_article_url(art)
+        art_url = str(norm_art.get("url") or "").strip()
+        if art_url and art_url in excluded_urls:
+            continue
+        filtered.append(norm_art)
+    return filtered
+
+
+def _generate_passage_fitting_title_with_llm(
+    rec: Dict[str, Any],
+    fallback_topic: str,
+) -> str:
+    """지문(passage)과 문항 내용을 바탕으로 지문에 어울리는 고유 문제 이름을 생성합니다."""
+    passage = str(rec.get("passage") or "").strip()
+    q0 = (
+        ((rec.get("questions") or [{}])[0])
+        if isinstance(rec.get("questions"), list)
+        else {}
+    )
+    stem = str(q0.get("stem") or "").strip()
+
+    if not passage and not stem:
+        return f"{fallback_topic}_독해_문제"
+
+    prompt = (
+        "제공된 지문과 문항을 읽고, 지문의 핵심 쟁점과 내용이 바로 드러나는 "
+        "고유한 문제 이름(제목)을 하나 만들어 주세요.\n"
+        "규칙:\n"
+        "- 'AI 퀴즈', '문제 1', '제재성 문항' 같은 뭉뚱그린 이름 대신 지문 고유 주제가 드러나게 작성하세요.\n"
+        "- 특수문자 없이 간결한 한국어 명사구로 8~28자 내외로 작성하세요.\n"
+        "- 설명이나 따옴표 없이 제목 텍스트만 출력하세요.\n\n"
+        f"참고 분야: {fallback_topic}\n"
+        f"문항: {stem[:300]}\n"
+        f"지문:\n{passage[:1500]}"
+    )
+    raw = invoke_llm_with_fallback(
+        messages=[HumanMessage(content=prompt)],
+        temperature=0.3,
+        max_tokens=3200,
+        prefer_local=True,
+    )
+    title_text = re.sub(r'^[\s"\'`]+|[\s"\'`]+$', "", (raw or "").strip())
+    title_text = re.sub(r"\s+", " ", title_text)
+    if title_text:
+        return title_text[:50]
+    return stem[:30].strip() or f"{fallback_topic}_문제"
+
+
 def fetch_articles_for_quiz(
     keyword: Optional[str],
     limit: int,
@@ -149,9 +326,11 @@ def fetch_articles_for_quiz(
     storage_mode_state.json에 따라:
     - Neon(PostgreSQL): pgvector + pgvectorscale + FTS
     - SQLite/로컬: 원본 뉴스는 news_store.sqlite에서 읽고, 벡터 인덱스는 FAISS(cookie/faiss_quiz_rag)에 저장·검색
+    - 반환되는 모든 기사 객체에 'url' 필드가 유지되도록 정규화합니다.
     """
     mode = read_storage_mode()
-    top_k = max(limit * 2, 8)
+    used_urls = collect_used_urls_from_project(_PROJECT_DIR)
+    top_k = max(limit * 4, 15)
     query_str = user_text or (keyword or "")
 
     if mode in ("postgres", "postgresql", "neon") and os.getenv("DATABASE_URL"):
@@ -187,30 +366,39 @@ def fetch_articles_for_quiz(
                         top_k=top_k,
                     )
                     if hits:
-                        return hits[:limit]
+                        norm_hits = [_normalize_article_url(h) for h in hits]
+                        unused_hits = _filter_unused_articles(norm_hits, used_urls)
+                        chosen_hits = unused_hits if unused_hits else norm_hits
+                        return chosen_hits[:limit]
             finally:
                 cur.close()
                 conn.close()
         except Exception as e:
             print(f"[Quiz Postgres 하이브리드 RAG 실패, 로컬 FAISS로 폴백]: {e}")
 
-    raw_res = mcp_tools.get_recent_news_for_quiz(
-        category="전체",
-        limit=120,
-        sqlite_path=DEFAULT_SQLITE_PATH,
+    tools_mod = _get_mcp_tools_fallback(mcp_tools)
+    raw_res = (
+        tools_mod.get_recent_news_for_quiz(
+            category="전체",
+            limit=120,
+            sqlite_path=DEFAULT_SQLITE_PATH,
+        )
+        if tools_mod is not None
+        else "{}"
     )
     bundle = json.loads(raw_res) if raw_res else {}
-    recent_articles = list(bundle.get("articles") or [])
+    recent_articles = [_normalize_article_url(a) for a in (bundle.get("articles") or [])]
 
-    if keyword and keyword.strip():
-        cat_res = mcp_tools.get_recent_news_for_quiz(
+    if keyword and keyword.strip() and tools_mod is not None:
+        cat_res = tools_mod.get_recent_news_for_quiz(
             category=keyword,
             limit=60,
             sqlite_path=DEFAULT_SQLITE_PATH,
         )
         cat_bundle = json.loads(cat_res) if cat_res else {}
         seen_keys = {_article_doc_key(a) for a in recent_articles}
-        for art in cat_bundle.get("articles") or []:
+        for raw_art in cat_bundle.get("articles") or []:
+            art = _normalize_article_url(raw_art)
             dk = _article_doc_key(art)
             if dk not in seen_keys:
                 recent_articles.append(art)
@@ -257,7 +445,25 @@ def fetch_articles_for_quiz(
             top_k=top_k,
         )
 
-    return (hits or recent_articles)[:limit]
+    url_by_key = {
+        _article_doc_key(a): a.get("url")
+        for a in recent_articles
+        if a.get("url")
+    }
+    enriched_hits: List[Dict[str, Any]] = []
+    for h in hits or []:
+        nh = _normalize_article_url(h)
+        if not nh.get("url"):
+            dk = _article_doc_key(nh)
+            if dk in url_by_key:
+                nh = dict(nh)
+                nh["url"] = url_by_key[dk]
+        enriched_hits.append(nh)
+
+    candidates = enriched_hits or recent_articles
+    unused_candidates = _filter_unused_articles(candidates, used_urls)
+    final_articles = unused_candidates if unused_candidates else candidates
+    return [_normalize_article_url(a) for a in final_articles[:limit]]
 
 
 def _extract_choice_numbers(user_answer: str, max_choices: int) -> List[int]:
@@ -327,7 +533,7 @@ def _generate_dynamic_mc_feedback(ctx: Dict[str, Any]) -> Optional[str]:
     resp = invoke_llm_with_fallback(
         messages=[HumanMessage(content=prompt)],
         temperature=0.35,
-        max_tokens=450,
+        max_tokens=3200,
         prefer_local=False,
     )
     return (resp or "").strip() or None
@@ -423,7 +629,7 @@ def _grade_thread_submission(
         invoke_llm_with_fallback(
             messages=[HumanMessage(content=prompt)],
             temperature=0.1,
-            max_tokens=500,
+            max_tokens=3200,
             prefer_local=False,
         )
         or ""
@@ -481,6 +687,8 @@ def _format_requested_quiz_extras(
             "기사 보여",
             "기사 알려",
             "출처",
+            "링크",
+            "원본",
             "참고도",
         )
     )
@@ -496,14 +704,22 @@ def _format_requested_quiz_extras(
             or 1
         )
         excerpts = (quiz_record.get("source_excerpts") or [])[:disp_limit]
-        parts.append("*참고 기사 자료*")
+        record_urls = _extract_urls_from_record(quiz_record)
+        parts.append("*참고 기사 자료 및 원본 링크*")
         if excerpts:
-            for ex in excerpts:
-                parts.append(
-                    f"• *{ex.get('source') or '기사'}*: {ex.get('summary') or ''}"
+            for idx, ex in enumerate(excerpts):
+                u = str(ex.get("url") or "").strip() or (
+                    record_urls[idx] if idx < len(record_urls) else ""
                 )
+                url_str = f"\n  └ 원본 링크: {u}" if u else ""
+                parts.append(
+                    f"• *{ex.get('source') or '기사'}*: {ex.get('summary') or ''}{url_str}"
+                )
+        elif record_urls:
+            for u in record_urls[:disp_limit]:
+                parts.append(f"• 원본 링크: {u}")
         else:
-            parts.append("• 저장된 기사 발췌가 없습니다.")
+            parts.append("• 저장된 기사 발췌 및 원본 링크가 없습니다.")
 
     if want_rubric:
         rubric = quiz_record.get("rubric") or []
@@ -540,6 +756,7 @@ def _build_quiz_evidence_json(quiz_record: Dict[str, Any]) -> Dict[str, Any]:
         },
         "rubric": quiz_record.get("rubric") or [],
         "source_excerpts": quiz_record.get("source_excerpts") or [],
+        "source_urls": _extract_urls_from_record(quiz_record),
     }
 
 
@@ -618,7 +835,7 @@ def _answer_quiz_rebuttal_with_context(
     invoke_kwargs: Dict[str, Any] = {
         "messages": [HumanMessage(content=prompt)],
         "temperature": 0.2,
-        "max_tokens": 1100,
+        "max_tokens": 3200,
         "prefer_local": False,
     }
     try:
@@ -654,6 +871,14 @@ def _answer_quiz_rebuttal_with_context(
         ls_project=ls_project,
         run_id=run_id,
     )
+    _append_langsmith_event_to_record(
+        quiz_record=quiz_record,
+        event_type="rebuttal",
+        user_id=user_id,
+        user_input=user_message,
+        assistant_output=final_reply,
+        run_id=run_id,
+    )
 
     return f"{final_reply}\n\n_🔎 LangSmith 추적: `{ls_project}` (`{run_id[:8]}`)_"
 
@@ -687,10 +912,19 @@ def try_handle_quiz_thread_reply(
         say(text=rebuttal_msg, thread_ts=thread_ts)
         return True
 
+    run_id = str(uuid.uuid4())
     verdict_msg = _grade_thread_submission(
         quiz_record=matched_quiz,
         user_answer=answer_text,
         user_id=user_id or "unknown",
+    )
+    _append_langsmith_event_to_record(
+        quiz_record=matched_quiz,
+        event_type="feedback",
+        user_id=user_id or "unknown",
+        user_input=answer_text,
+        assistant_output=verdict_msg,
+        run_id=run_id,
     )
     say(text=verdict_msg, thread_ts=thread_ts)
     return True
@@ -745,7 +979,7 @@ def _detect_regeneration_request(
         invoke_llm_with_fallback(
             [HumanMessage(content=prompt)],
             temperature=0.0,
-            max_tokens=150,
+            max_tokens=3200,
             prefer_local=True,
         )
         or ""
@@ -785,37 +1019,116 @@ def _detect_regeneration_request(
     }
 
 
+def _attach_top_level_source_urls(
+    json_file_path: str,
+    new_urls: List[str],
+    rec: Dict[str, Any],
+) -> None:
+    """저장된 PROJECT/<주제>.json 파일 최상위('records'와 같은 레벨)에 source_urls를 기록합니다."""
+    if not json_file_path or not os.path.isfile(json_file_path):
+        return
+
+    with open(json_file_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+
+    if not isinstance(payload, dict):
+        return
+
+    existing_top = payload.get("source_urls")
+    merged: List[str] = []
+    if isinstance(existing_top, list):
+        for u in existing_top:
+            u_clean = str(u or "").strip()
+            if u_clean and u_clean not in merged:
+                merged.append(u_clean)
+
+    for u in list(new_urls or []) + _extract_urls_from_record(rec):
+        u_clean = str(u or "").strip()
+        if u_clean and u_clean not in merged:
+            merged.append(u_clean)
+
+    payload["source_urls"] = merged
+
+    tmp_path = f"{json_file_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as out_f:
+        json.dump(payload, out_f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, json_file_path)
+
+
 def _retitle_quiz_record_to_own_file(
     result: Dict[str, Any],
     default_topic: str,
 ) -> Dict[str, Any]:
-    """생성된 문제 제목을 파일명으로 하는 별도 PROJECT/<제목>.json으로 분리 저장합니다."""
+    """생성된 문제에 출처 URL과 지문 기반 고유 제목을 부여하고 PROJECT/<제목>.json으로 분리 저장합니다."""
     rec = dict(result.get("quiz_record") or {})
     if not rec or result.get("aborted") or rec.get("aborted_no_articles"):
         return result
 
-    q0 = ((rec.get("questions") or [{}])[0]) if isinstance(rec.get("questions"), list) else {}
-    raw_title = (
-        rec.get("title")
-        or q0.get("stem")
-        or f"{default_topic}_문제"
+    articles = [_normalize_article_url(a) for a in (result.get("articles") or [])]
+    article_urls: List[str] = []
+    for art in articles:
+        if isinstance(art, dict):
+            u = str(art.get("url") or "").strip()
+            if u and u not in article_urls:
+                article_urls.append(u)
+
+    existing_urls = _extract_urls_from_record(rec)
+    merged_urls = list(dict.fromkeys(existing_urls + article_urls))
+    rec["source_urls"] = merged_urls
+
+    excerpts = rec.get("source_excerpts")
+    if isinstance(excerpts, list):
+        for idx, ex in enumerate(excerpts):
+            if isinstance(ex, dict) and not ex.get("url") and idx < len(merged_urls):
+                ex["url"] = merged_urls[idx]
+
+    fitted_title = _generate_passage_fitting_title_with_llm(
+        rec=rec,
+        fallback_topic=default_topic,
     )
+    rec["title"] = fitted_title
+
     old_saved_path = result.get("saved_path")
     new_topic_key = _resolve_unique_topic_for_title(
-        preferred_title=str(raw_title),
+        preferred_title=fitted_title,
         fallback_topic=default_topic,
-        existing_json_path=old_saved_path,
+        existing_json_path=None,
     )
-
     rec["topic"] = new_topic_key
-    if not rec.get("title"):
-        rec["title"] = str(raw_title).strip()
+
+    ls_info = dict(rec.get("langsmith") or {})
+    ls_meta = dict(ls_info.get("metadata") or {})
+    ls_meta.update({
+        "quiz_id": rec.get("quiz_id"),
+        "title": fitted_title,
+        "topic": new_topic_key,
+        "langsmith_project": ls_info.get("project_name"),
+    })
+    ls_info["metadata"] = ls_meta
+    rec["langsmith"] = ls_info
 
     saved_file = quiz_dbms.save_quiz(topic=new_topic_key, quiz_record=rec)
+    _attach_top_level_source_urls(saved_file, merged_urls, rec)
+
+    qid = str(rec.get("quiz_id") or "").strip()
+    if (
+        qid
+        and old_saved_path
+        and os.path.abspath(old_saved_path) != os.path.abspath(saved_file)
+    ):
+        try:
+            quiz_dbms.delete_quiz(qid)
+            saved_file = quiz_dbms.save_quiz(topic=new_topic_key, quiz_record=rec)
+            _attach_top_level_source_urls(saved_file, merged_urls, rec)
+        except Exception:
+            pass
+
     updated_result = dict(result)
+    updated_result["articles"] = articles
     updated_result["quiz_record"] = rec
     updated_result["saved_path"] = saved_file
     return updated_result
+
 
 def _post_and_bind_thread(
     result: Dict[str, Any], event: Dict[str, Any], say: Any
@@ -845,11 +1158,16 @@ def _post_and_bind_thread(
             "ts"
         )
     if thread_ts:
-        quiz_dbms.save_quiz(
+        saved_file = quiz_dbms.save_quiz(
             topic=rec["topic"],
             quiz_record=rec,
             thread_ts=str(thread_ts),
             channel_id=event.get("channel"),
+        )
+        _attach_top_level_source_urls(
+            saved_file,
+            list(rec.get("source_urls") or []),
+            rec,
         )
 
 
@@ -860,6 +1178,13 @@ def handle_quiz_generate(
     say: Any,
     mcp_tools: Any,
 ) -> None:
+    channel_id = str(event.get("channel") or "")
+    user_id = str(event.get("user") or "")
+    event_ts = str(event.get("ts") or event.get("event_ts") or "")
+    gen_dedup_key = f"gen:{channel_id}:{user_id}:{event_ts or (user_text or '').strip()}"
+    if _is_duplicate_quiz_generation(gen_dedup_key):
+        return
+
     merged = unwrap_tool_args(chosen)
     candidate_kw = clean_str_arg(merged.get("keyword")) or clean_str_arg(
         merged.get("category")
@@ -1099,6 +1424,7 @@ def import_quiz_json_to_project(
         "rejected": rejected,
     }
 
+
 def _resolve_topic_json_file(topic: Optional[str]) -> Optional[str]:
     if not topic:
         return None
@@ -1117,6 +1443,7 @@ def _resolve_topic_json_file(topic: Optional[str]) -> Optional[str]:
                 return cand
     return None
 
+
 def _resolve_db_intent_and_topic_with_llm(
     user_text: str,
     merged: Dict[str, Any],
@@ -1124,8 +1451,6 @@ def _resolve_db_intent_and_topic_with_llm(
 ) -> Tuple[str, Optional[str]]:
     """
     로컬 LLM을 우선 사용해 PROJECT DB 세부 의도(intent)와 대상 주제(topic)를 판별합니다.
-    반환: (intent, topic)
-      - intent: "send_topic_file" | "export_bundle" | "list" | "get" | "extract" | "delete" | "sync_rag" | "import"
     """
     hinted_topic = (
         clean_str_arg(merged.get("topic"))
@@ -1169,7 +1494,7 @@ def _resolve_db_intent_and_topic_with_llm(
         raw_llm = invoke_llm_with_fallback(
             messages=[HumanMessage(content=prompt)],
             temperature=0.0,
-            max_tokens=200,
+            max_tokens=3200,
             prefer_local=True,
         )
         parsed = extract_json(raw_llm or "") or {}
@@ -1210,6 +1535,7 @@ def _resolve_db_intent_and_topic_with_llm(
         return "get", hinted_topic
     return "list", hinted_topic
 
+
 def handle_quiz_db_manage(
     event: Dict[str, Any],
     chosen: Dict[str, Any],
@@ -1240,7 +1566,7 @@ def handle_quiz_db_manage(
                 sqlite_path=DEFAULT_SQLITE_PATH,
             )
             bundle = json.loads(raw_res) if raw_res else {}
-            candidates = list(bundle.get("articles") or [])
+            candidates = [_normalize_article_url(a) for a in (bundle.get("articles") or [])]
         sync_res = sync_rag_index_standalone(
             storage_mode=mode,
             index_dir=faiss_dir,
@@ -1279,7 +1605,7 @@ def handle_quiz_db_manage(
             if os.path.exists(upload_path):
                 os.remove(upload_path)
         return
-    
+
     if intent == "export_bundle":
         out_path = os.path.join(_PROJECT_DIR, f"bundle_{style}.json")
         saved = quiz_dbms.export_bundle(
@@ -1384,6 +1710,7 @@ def handle_quiz_db_manage(
 
         say(text="⚠️ 프로젝트 퀴즈 삭제 도구를 찾지 못해 삭제를 실행하지 않았습니다.")
         return
+
     if intent == "extract":
         raw_fields = merged.get("fields")
         fields_list = (
@@ -1462,6 +1789,7 @@ def handle_quiz_db_manage(
     ]
     say(text="📂 *PROJECT 퀴즈 DB 목록*\n" + "\n".join(lines))
 
+
 def handle_quiz_ui_submit(body: Dict[str, Any], client: Any) -> None:
     user_id = (body.get("user") or {}).get("id") or "unknown"
     channel_id = (body.get("channel") or {}).get("id")
@@ -1517,11 +1845,20 @@ def handle_quiz_ui_submit(body: Dict[str, Any], client: Any) -> None:
         if head.isdigit():
             selected_indices.append(int(head))
 
+    run_id = str(uuid.uuid4())
     reply_text = grade_multiple_choice_deterministic(
         quiz_record=matched_quiz,
         selected_indices=selected_indices,
         raw_user_text=", ".join(selected_values),
         user_id=user_id,
+    )
+    _append_langsmith_event_to_record(
+        quiz_record=matched_quiz,
+        event_type="feedback",
+        user_id=user_id,
+        user_input=", ".join(selected_values),
+        assistant_output=reply_text,
+        run_id=run_id,
     )
     client.chat_postMessage(
         channel=channel_id,
@@ -1630,10 +1967,19 @@ def handle_quiz_essay_modal_submit(body: Dict[str, Any], client: Any) -> None:
     if _is_duplicate_submission(dedup_key):
         return
 
+    run_id = str(uuid.uuid4())
     verdict_msg = _grade_thread_submission(
         quiz_record=matched_quiz,
         user_answer=answer_text,
         user_id=user_id,
+    )
+    _append_langsmith_event_to_record(
+        quiz_record=matched_quiz,
+        event_type="feedback",
+        user_id=user_id,
+        user_input=answer_text,
+        assistant_output=verdict_msg,
+        run_id=run_id,
     )
     post_kwargs: Dict[str, Any] = {"channel": channel_id, "text": verdict_msg}
     if thread_ts:
@@ -1703,6 +2049,7 @@ def download_slack_json_files(
 
     return saved_paths
 
+
 def build_reusable_questions_json(
     topic: str,
     target_file: str,
@@ -1727,6 +2074,13 @@ def build_reusable_questions_json(
         or "quiz"
     )
 
+    top_source_urls: List[str] = []
+    if isinstance(raw_data, dict) and isinstance(raw_data.get("source_urls"), list):
+        for u in raw_data["source_urls"]:
+            u_clean = str(u or "").strip()
+            if u_clean and u_clean not in top_source_urls:
+                top_source_urls.append(u_clean)
+
     items: List[Dict[str, Any]] = []
     for rec_idx, rec in enumerate(records):
         if not isinstance(rec, dict):
@@ -1737,6 +2091,10 @@ def build_reusable_questions_json(
         rec_title = rec.get("title") or ""
         rec_type = rec.get("question_type") or ""
         rec_is_essay = rec.get("is_essay")
+        rec_urls = _extract_urls_from_record(rec)
+        for u in rec_urls:
+            if u not in top_source_urls:
+                top_source_urls.append(u)
 
         questions = rec.get("questions")
         q_list = questions if isinstance(questions, list) and questions else [{}]
@@ -1765,11 +2123,13 @@ def build_reusable_questions_json(
                 "context": {
                     "passage": rec.get("passage") or "",
                     "source_excerpts": rec.get("source_excerpts") or [],
+                    "source_urls": rec_urls,
                     "rubric": rec.get("rubric") or [],
                 },
                 "meta": {
                     "design_plan": rec.get("design_plan"),
                     "quality_report": rec.get("quality_report"),
+                    "langsmith": rec.get("langsmith"),
                     "saved_at": rec.get("saved_at"),
                 },
             })
@@ -1781,6 +2141,7 @@ def build_reusable_questions_json(
         "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "record_count": len(records),
         "total_questions": len(items),
+        "source_urls": top_source_urls,
         "items": items,
     }
 
@@ -1822,123 +2183,44 @@ def load_questions_bank(
     return filtered
 
 
-
-
-
-def build_reusable_questions_json(
-    topic: str,
-    target_file: str,
-    output_dir: Optional[str] = None,
-) -> str:
-    with open(target_file, "r", encoding="utf-8") as f:
-        raw_data = json.load(f)
-
-    records = (
-        raw_data.get("records")
-        if isinstance(raw_data, dict) and isinstance(raw_data.get("records"), list)
-        else raw_data.get("quizzes")
-        if isinstance(raw_data, dict) and isinstance(raw_data.get("quizzes"), list)
-        else raw_data
-        if isinstance(raw_data, list)
-        else []
+def _append_langsmith_event_to_record(
+    quiz_record: Dict[str, Any],
+    event_type: str,
+    user_id: str,
+    user_input: str,
+    assistant_output: str,
+    run_id: str,
+) -> None:
+    """각 records 항목의 langsmith 블록에 채점/피드백/반박 실행 이력을 영구 기록합니다."""
+    ls_info = dict(quiz_record.get("langsmith") or {})
+    project_name = (
+        str(ls_info.get("project_name") or "").strip()
+        or f"quiz-{quiz_record.get('topic') or 'general'}-{str(quiz_record.get('quiz_id') or '')[-4:]}"
     )
+    ls_info["project_name"] = project_name
 
-    resolved_topic = (
-        topic
-        or (raw_data.get("topic") if isinstance(raw_data, dict) else None)
-        or "quiz"
-    )
+    log_key = "rebuttal_logs" if event_type == "rebuttal" else "feedback_logs"
+    logs = list(ls_info.get(log_key) or [])
+    logs.append({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "event_type": event_type,
+        "user_id": user_id,
+        "user_input": user_input[:1000],
+        "assistant_output": assistant_output[:1500],
+        "langsmith_project": project_name,
+        "langsmith_run_id": run_id,
+    })
+    ls_info[log_key] = logs[-20:]
+    ls_info["last_run_id"] = run_id
+    quiz_record["langsmith"] = ls_info
 
-    items: List[Dict[str, Any]] = []
-    for rec_idx, rec in enumerate(records):
-        if not isinstance(rec, dict):
-            continue
-
-        quiz_id = rec.get("quiz_id") or rec.get("id") or f"quiz_{rec_idx + 1}"
-        rec_topic = rec.get("topic") or resolved_topic
-        rec_title = rec.get("title") or ""
-        rec_type = rec.get("question_type") or ""
-        rec_is_essay = rec.get("is_essay")
-
-        questions = rec.get("questions")
-        q_list = questions if isinstance(questions, list) and questions else [{}]
-
-        for q_idx, q_obj in enumerate(q_list):
-            if not isinstance(q_obj, dict):
-                q_obj = {}
-            q_num = q_obj.get("number") or (q_idx + 1)
-            items.append({
-                "uid": f"{quiz_id}#q{q_num}",
-                "quiz_id": quiz_id,
-                "question_number": q_num,
-                "topic": rec_topic,
-                "title": rec_title,
-                "question_type": rec_type,
-                "is_essay": rec_is_essay,
-                "question": {
-                    "stem": q_obj.get("stem") or q_obj.get("question") or "",
-                    "box_example": q_obj.get("box_example"),
-                    "choices": q_obj.get("choices") or [],
-                    "answer": q_obj.get("answer"),
-                    "answer_index": q_obj.get("answer_index"),
-                    "answer_indices": q_obj.get("answer_indices") or [],
-                    "explanation": q_obj.get("explanation") or "",
-                },
-                "context": {
-                    "passage": rec.get("passage") or "",
-                    "source_excerpts": rec.get("source_excerpts") or [],
-                    "rubric": rec.get("rubric") or [],
-                },
-                "meta": {
-                    "design_plan": rec.get("design_plan"),
-                    "quality_report": rec.get("quality_report"),
-                    "saved_at": rec.get("saved_at"),
-                },
-            })
-
-    bundle = {
-        "schema_version": "1.0",
-        "topic": resolved_topic,
-        "source_file": os.path.basename(target_file),
-        "exported_at": datetime.now().isoformat(timespec="seconds"),
-        "record_count": len(records),
-        "total_questions": len(items),
-        "items": items,
-    }
-
-    out_dir = output_dir or _PROJECT_DIR
-    os.makedirs(out_dir, exist_ok=True)
-    safe_topic = re.sub(r"[^A-Za-z0-9가-힣_-]+", "_", str(resolved_topic)).strip("_") or "quiz"
-    out_path = os.path.join(out_dir, f"{safe_topic}_questions_bank.json")
-    with open(out_path, "w", encoding="utf-8") as out_f:
-        json.dump(bundle, out_f, ensure_ascii=False, indent=2)
-    return out_path
-
-
-def load_questions_bank(
-    bank_path: str,
-    quiz_id: Optional[str] = None,
-    question_type: Optional[str] = None,
-    only_passed_quality: bool = False,
-) -> List[Dict[str, Any]]:
-    with open(bank_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    items = data.get("items") if isinstance(data, dict) else []
-    if not isinstance(items, list):
-        return []
-
-    filtered: List[Dict[str, Any]] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        if quiz_id and item.get("quiz_id") != quiz_id:
-            continue
-        if question_type and item.get("question_type") != question_type:
-            continue
-        if only_passed_quality:
-            q_rep = (item.get("meta") or {}).get("quality_report") or {}
-            if q_rep.get("passed") is False:
-                continue
-        filtered.append(item)
-    return filtered
+    if quiz_record.get("topic"):
+        try:
+            saved_file = quiz_dbms.save_quiz(topic=quiz_record["topic"], quiz_record=quiz_record)
+            _attach_top_level_source_urls(
+                saved_file,
+                list(quiz_record.get("source_urls") or []),
+                quiz_record,
+            )
+        except Exception:
+            pass
