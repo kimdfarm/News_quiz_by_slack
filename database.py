@@ -27,7 +27,7 @@ def _should_use_sqlite_for_init() -> bool:
         )
     except ImportError:
         try:
-            from news.storage_mode_config import (
+            from crawler.news.storage_mode_config import (
                 get_persisted_storage_mode,
                 normalize_storage_mode,
             )
