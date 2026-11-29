@@ -14,9 +14,6 @@ from dotenv import load_dotenv
 import feedparser
 from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnableLambda
-from langchain_groq import ChatGroq
-from langchain_ollama import ChatOllama
 import requests
 import trafilatura
 
@@ -26,7 +23,19 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
 SQLITE_DIR = os.path.join(PROJECT_ROOT, "SQLITE")
 
-_raw_sqlite_name = os.path.basename((os.getenv("NEWS_SQLITE_PATH") or "news_store.sqlite").strip())
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+try:
+    from slack.llm_router import get_last_used_model, get_router_llm
+except ImportError:
+    from llm_router import get_last_used_model, get_router_llm
+
+_raw_sqlite_name = os.path.basename(
+    (os.getenv("NEWS_SQLITE_PATH") or "news_store.sqlite").strip()
+)
 if not _raw_sqlite_name.endswith((".sqlite", ".db", ".sqlite3")):
     _raw_sqlite_name = f"{_raw_sqlite_name}.sqlite"
 
@@ -50,13 +59,7 @@ os.environ["LANGSMITH_TRACING"] = "false"
 os.environ["LANGCHAIN_ENDPOINT"] = ""
 os.environ["LANGSMITH_ENDPOINT"] = ""
 
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
-if BASE_DIR not in sys.path:
-    sys.path.insert(0, BASE_DIR)
-
 from database import (
-    compute_text_similarity,
     generate_content_hash,
     get_db_connection,
     save_news_article,
@@ -72,9 +75,7 @@ DEFAULT_HEADERS = {
     "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 _CACHED_CHAIN = None
-_CACHED_CHAIN_LABEL = None
 MIN_LLM_CONTENT_CHARS = int(os.getenv("MIN_LLM_CONTENT_CHARS", "120"))
-_LAST_USED_MODEL = None
 
 
 def _resolve_storage_mode(storage_mode: Optional[str] = None) -> str:
@@ -100,7 +101,11 @@ def _import_sqlite_store():
         try:
             mod = __import__(
                 mod_name,
-                fromlist=["init_sqlite_db", "get_existing_urls_sqlite", "save_news_article_sqlite"],
+                fromlist=[
+                    "init_sqlite_db",
+                    "get_existing_urls_sqlite",
+                    "save_news_article_sqlite",
+                ],
             )
             if (
                 hasattr(mod, "get_existing_urls_sqlite")
@@ -110,7 +115,9 @@ def _import_sqlite_store():
         except ImportError:
             continue
 
-    raise ModuleNotFoundError("sqlite_store 모듈을 찾을 수 없습니다. sqlite_store.py 위치를 확인해 주세요.")
+    raise ModuleNotFoundError(
+        "sqlite_store 모듈을 찾을 수 없습니다. sqlite_store.py 위치를 확인해 주세요."
+    )
 
 
 def _resolve_sqlite_path(sqlite_path: Optional[str] = None) -> str:
@@ -118,97 +125,92 @@ def _resolve_sqlite_path(sqlite_path: Optional[str] = None) -> str:
     return cleaned if cleaned else DEFAULT_SQLITE_PATH
 
 
-def _fetch_existing_urls_by_mode(urls: list, mode: str, sqlite_path: Optional[str]) -> set:
+def _fetch_existing_urls_by_mode(
+    urls: list, mode: str, sqlite_path: Optional[str]
+) -> set:
     try:
         if mode == "sqlite":
             effective_sqlite = _resolve_sqlite_path(sqlite_path)
             sqlite_store = _import_sqlite_store()
             if hasattr(sqlite_store, "init_sqlite_db"):
                 sqlite_store.init_sqlite_db(effective_sqlite)
-            result = sqlite_store.get_existing_urls_sqlite(urls, db_path=effective_sqlite)
+            result = sqlite_store.get_existing_urls_sqlite(
+                urls, db_path=effective_sqlite
+            )
         else:
             result = get_existing_urls(urls)
         return set(result) if result else set()
     except Exception as e:
-        print(f"  [!] 기존 URL 조회 실패 ({mode}), 중복 체크를 건너뜁니다: {e}", file=sys.stderr)
+        print(
+            f"  [!] 기존 URL 조회 실패 ({mode}), 중복 체크를 건너뜁니다: {e}",
+            file=sys.stderr,
+        )
         return set()
 
 
-def _persist_article_by_mode(article_data: dict, mode: str, sqlite_path: Optional[str]):
+def _persist_article_by_mode(
+    article_data: dict, mode: str, sqlite_path: Optional[str]
+):
     if mode == "sqlite":
         effective_sqlite = _resolve_sqlite_path(sqlite_path)
         sqlite_store = _import_sqlite_store()
-        sqlite_store.save_news_article_sqlite(article_data, db_path=effective_sqlite)
+        sqlite_store.save_news_article_sqlite(
+            article_data, db_path=effective_sqlite
+        )
         return
     save_news_article(article_data)
 
 
-def _wrap_with_model_tracker(chain, model_label: str):
-    def _mark_success(output):
-        global _LAST_USED_MODEL
-        _LAST_USED_MODEL = model_label
-        return output
-
-    return chain | RunnableLambda(_mark_success)
-
-
-def _get_groq_model_queue() -> List[str]:
-    raw_list = os.getenv("GROQ_MODELS", "").strip()
-    if raw_list:
-        models = [m.strip() for m in raw_list.split(",") if m.strip()]
-        if models:
-            return list(dict.fromkeys(models))
-
-    primary = (os.getenv("GROQ_MODEL") or "qwen/qwen3.8-27b").strip()
-    fallbacks_raw = os.getenv("GROQ_FALLBACK_MODELS", "openai/gpt-oss-120b,openai/gpt-oss-20b").strip()
-    fallbacks = [m.strip() for m in fallbacks_raw.split(",") if m.strip()]
-    return list(dict.fromkeys([primary] + fallbacks))
-
-
-from slack.llm_router import get_router_llm
-
-
 def _get_or_build_chain():
-  global _CACHED_CHAIN, _CACHED_CHAIN_LABEL
-  if _CACHED_CHAIN is not None:
-    return _CACHED_CHAIN, _CACHED_CHAIN_LABEL
+    global _CACHED_CHAIN
+    if _CACHED_CHAIN is not None:
+        return _CACHED_CHAIN
 
-  parser = JsonOutputParser()
-  prompt = ChatPromptTemplate.from_messages([
-      (
-          "system",
-          "뉴스 기사 및 기자 관점 분석기입니다. 유효한 JSON만 출력하세요. "
-          "키: summary_facts(문자열), author_opinion(문자열), "
-          "stance_type('긍정'|'부정'|'비판'|'중립'), keywords(문자열 리스트, 최대 5개).",
-      ),
-      (
-          "human",
-          "제목: {title}\n"
-          "본문: {content}\n\n"
-          "1. summary_facts: 핵심 사실 요약(3문장 이내)\n"
-          "2. author_opinion: 기자 관점·전망·비판('기자는 ~평가한다' 같은 설명투 지양, 없으면 \"\")\n"
-          "3. stance_type: 긍정, 부정, 비판, 중립 중 1개\n"
-          "4. keywords: 핵심 키워드(최대 5개)\n"
-          "JSON 예시: {{\"summary_facts\":\"...\",\"author_opinion\":\"...\",\"stance_type\":\"중립\",\"keywords\":[\"...\"]}}",
-      ),
-  ])
+    parser = JsonOutputParser()
+    prompt = ChatPromptTemplate.from_messages([
+        (
+            "system",
+            "뉴스 기사 및 기자 관점 분석기입니다. 유효한 JSON만 출력하세요. "
+            "키: summary_facts(문자열), author_opinion(문자열), "
+            "stance_type('긍정'|'부정'|'비판'|'중립'), keywords(문자열 리스트,"
+            " 최대 5개).",
+        ),
+        (
+            "human",
+            "제목: {title}\n"
+            "본문: {content}\n\n"
+            "1. summary_facts: 핵심 사실 요약(3문장 이내)\n"
+            "2. author_opinion: 기자 관점·전망·비판('기자는 ~평가한다' 같은"
+            ' 설명투 지양, 없으면 "")\n'
+            "3. stance_type: 긍정, 부정, 비판, 중립 중 1개\n"
+            "4. keywords: 핵심 키워드(최대 5개)\n"
+            'JSON 예시: {{"summary_facts":"...","author_opinion":"...","stance_type":"중립","keywords":["..."]}}',
+        ),
+    ])
 
-  max_tokens = int(os.getenv("GROQ_MAX_TOKENS", "700"))
-  prefer_local = os.getenv("PREFER_LOCAL_LLM", "false").lower() == "true"
+    max_tokens = int(os.getenv("GROQ_MAX_TOKENS", "700"))
+    prefer_local = (
+        os.getenv("PREFER_LOCAL_LLM", "false").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
 
-  router_llm = get_router_llm(
-      temperature=0.1,
-      max_tokens=max_tokens,
-      prefer_local=prefer_local,
-  )
+    router_llm = get_router_llm(
+        temperature=0.1,
+        max_tokens=max_tokens,
+        prefer_local=prefer_local,
+    )
 
-  chain = (prompt | router_llm | parser).with_config({"run_name": "rss_article_chain"})
-  _CACHED_CHAIN = _wrap_with_model_tracker(chain, "llm_router")
-  _CACHED_CHAIN_LABEL = "llm_router"
-  return _CACHED_CHAIN, _CACHED_CHAIN_LABEL
+    _CACHED_CHAIN = (prompt | router_llm | parser).with_config({
+        "run_name": "rss_article_chain"
+    })
+    return _CACHED_CHAIN
+
+
 def get_existing_urls(urls: list) -> set:
     """여러 URL 중 이미 news_perspectives에 존재하는 URL 집합을 한 번의 쿼리로 반환합니다."""
-    clean_urls = list({(u or "").strip() for u in (urls or []) if (u or "").strip()})
+    clean_urls = list(
+        {(u or "").strip() for u in (urls or []) if (u or "").strip()}
+    )
     if not clean_urls:
         return set()
 
@@ -244,7 +246,9 @@ def _parse_pub_date(raw_date: Optional[str], entry=None) -> datetime:
 
     if raw_date:
         s = _clean_text(raw_date)
-        s_no_tz = re.sub(r"\s*(KST|UTC|GMT|[+-]\d{2}:?\d{2})$", "", s, flags=re.IGNORECASE).strip()
+        s_no_tz = re.sub(
+            r"\s*(KST|UTC|GMT|[+-]\d{2}:?\d{2})$", "", s, flags=re.IGNORECASE
+        ).strip()
         for fmt in (
             "%Y-%m-%d %H:%M:%S",
             "%Y-%m-%d %H:%M",
@@ -281,7 +285,9 @@ def _fetch_xml_bytes(rss_url: str) -> Optional[bytes]:
     last_err: Optional[Exception] = None
     try:
         with requests.Session() as sess:
-            resp = sess.get(rss_url, headers=headers, timeout=15, allow_redirects=True)
+            resp = sess.get(
+                rss_url, headers=headers, timeout=15, allow_redirects=True
+            )
             resp.raise_for_status()
             return resp.content
     except Exception as e:
@@ -291,7 +297,11 @@ def _fetch_xml_bytes(rss_url: str) -> Optional[bytes]:
         import cloudscraper  # type: ignore
 
         scraper = cloudscraper.create_scraper(
-            browser={"browser": "chrome", "platform": "windows", "desktop": True}
+            browser={
+                "browser": "chrome",
+                "platform": "windows",
+                "desktop": True,
+            }
         )
         resp = scraper.get(rss_url, timeout=15)
         resp.raise_for_status()
@@ -323,12 +333,16 @@ def parse_rss_items(rss_url: str) -> List[dict]:
 
     items: List[dict] = []
     feed = feedparser.parse(raw_xml) if raw_xml else feedparser.parse(rss_url)
-    for entry in (getattr(feed, "entries", []) or []):
+    for entry in getattr(feed, "entries", []) or []:
         title = _clean_text(entry.get("title")) or "제목 없음"
         link = _clean_text(entry.get("link"))
-        description = _clean_text(entry.get("summary") or entry.get("description"))
+        description = _clean_text(
+            entry.get("summary") or entry.get("description")
+        )
         author = _clean_text(entry.get("author"))
-        raw_pub = _clean_text(entry.get("published") or entry.get("updated"))
+        raw_pub = _clean_text(
+            entry.get("published") or entry.get("updated")
+        )
         items.append({
             "title": title,
             "link": link,
@@ -347,9 +361,12 @@ def parse_rss_items(rss_url: str) -> List[dict]:
                 for node in xml_items:
                     raw_pub = _clean_text(node.findtext("pubDate"))
                     items.append({
-                        "title": _clean_text(node.findtext("title")) or "제목 없음",
+                        "title": _clean_text(node.findtext("title"))
+                        or "제목 없음",
                         "link": _clean_text(node.findtext("link")),
-                        "description": _clean_text(node.findtext("description")),
+                        "description": _clean_text(
+                            node.findtext("description")
+                        ),
                         "author": _clean_text(node.findtext("author")),
                         "pub_date_raw": raw_pub,
                         "published_at": _parse_pub_date(raw_pub),
@@ -359,17 +376,25 @@ def parse_rss_items(rss_url: str) -> List[dict]:
                     if idx >= len(items):
                         break
                     if not items[idx]["link"]:
-                        items[idx]["link"] = _clean_text(node.findtext("link"))
+                        items[idx]["link"] = _clean_text(
+                            node.findtext("link")
+                        )
                     if not items[idx]["author"]:
-                        items[idx]["author"] = _clean_text(node.findtext("author"))
+                        items[idx]["author"] = _clean_text(
+                            node.findtext("author")
+                        )
                     if not items[idx]["description"]:
-                        items[idx]["description"] = _clean_text(node.findtext("description"))
+                        items[idx]["description"] = _clean_text(
+                            node.findtext("description")
+                        )
                     if not items[idx]["pub_date_raw"]:
                         raw_pub = _clean_text(node.findtext("pubDate"))
                         items[idx]["pub_date_raw"] = raw_pub
                         items[idx]["published_at"] = _parse_pub_date(raw_pub)
         except Exception as e:
-            print(f"  [!] XML ElementTree 보조 파싱 스킵: {e}", file=sys.stderr)
+            print(
+                f"  [!] XML ElementTree 보조 파싱 스킵: {e}", file=sys.stderr
+            )
 
     return items
 
@@ -378,7 +403,9 @@ def _extract_arc_fusion_content(html_text: str) -> str:
     """조선일보 등 Arc Publishing(<script id='fusion-metadata'>) JSON에서 본문 텍스트를 추출합니다."""
     soup = BeautifulSoup(html_text, "html.parser")
     script_tag = soup.find("script", id="fusion-metadata")
-    script_body = script_tag.string or script_tag.get_text() if script_tag else html_text
+    script_body = (
+        script_tag.string or script_tag.get_text() if script_tag else html_text
+    )
 
     marker = "Fusion.globalContent="
     idx = script_body.find(marker)
@@ -408,7 +435,9 @@ def _extract_arc_fusion_content(html_text: str) -> str:
         el_type = el.get("type")
         if el_type in ("text", "raw_html", "header"):
             raw = el.get("content") or ""
-            clean = _clean_text(BeautifulSoup(raw, "html.parser").get_text(" ", strip=True))
+            clean = _clean_text(
+                BeautifulSoup(raw, "html.parser").get_text(" ", strip=True)
+            )
             if clean:
                 paragraphs.append(clean)
 
@@ -416,21 +445,32 @@ def _extract_arc_fusion_content(html_text: str) -> str:
 
 
 def fetch_article_details(url: str) -> dict:
-    result = {"raw_content": "", "author": "", "thumbnail": "", "final_url": url}
+    result = {
+        "raw_content": "",
+        "author": "",
+        "thumbnail": "",
+        "final_url": url,
+    }
     if not url:
         return result
 
     try:
-        response = requests.get(url, headers=DEFAULT_HEADERS, timeout=15, allow_redirects=True)
+        response = requests.get(
+            url, headers=DEFAULT_HEADERS, timeout=15, allow_redirects=True
+        )
         result["final_url"] = response.url or url
         if response.status_code != 200:
             print(
-                f"    [debug] status={response.status_code} url={result['final_url']} len=0",
+                f"    [debug] status={response.status_code}"
+                f" url={result['final_url']} len=0",
                 file=sys.stderr,
             )
             return result
 
-        if not response.encoding or response.encoding.lower() in ("iso-8859-1", "windows-1252"):
+        if not response.encoding or response.encoding.lower() in (
+            "iso-8859-1",
+            "windows-1252",
+        ):
             response.encoding = response.apparent_encoding or "utf-8"
 
         html_text = response.text
@@ -453,19 +493,29 @@ def fetch_article_details(url: str) -> dict:
                 result["raw_content"] = arc_text
 
         print(
-            f"    [debug] status={response.status_code} url={result['final_url']} len={len(result['raw_content'])}",
+            f"    [debug] status={response.status_code}"
+            f" url={result['final_url']} len={len(result['raw_content'])}",
             file=sys.stderr,
         )
         return result
     except Exception as e:
-        print(f"    [debug] request_error url={result['final_url']} err={e}", file=sys.stderr)
+        print(
+            f"    [debug] request_error url={result['final_url']} err={e}",
+            file=sys.stderr,
+        )
         print(f"  [!] 본문 스크래핑 실패 ({url}): {e}", file=sys.stderr)
         return result
 
 
-def _build_default_analysis(title: str, raw_content: str, category: str) -> dict:
+def _build_default_analysis(
+    title: str, raw_content: str, category: str
+) -> dict:
     clean_text = (raw_content or title or "").strip()
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?다])\s+", clean_text) if s.strip()]
+    sentences = [
+        s.strip()
+        for s in re.split(r"(?<=[.!?다])\s+", clean_text)
+        if s.strip()
+    ]
     summary = " ".join(sentences[:3]) if sentences else clean_text[:300]
     return {
         "summary_facts": summary[:450],
@@ -476,7 +526,9 @@ def _build_default_analysis(title: str, raw_content: str, category: str) -> dict
     }
 
 
-def analyze_article_with_llm(title: str, raw_content: str, category: str = "뉴스") -> dict:
+def analyze_article_with_llm(
+    title: str, raw_content: str, category: str = "뉴스"
+) -> dict:
     default_res = _build_default_analysis(title, raw_content, category)
     if not raw_content or len(raw_content.strip()) < MIN_LLM_CONTENT_CHARS:
         return default_res
@@ -491,9 +543,7 @@ def analyze_article_with_llm(title: str, raw_content: str, category: str = "뉴�
         content_for_llm = text
 
     try:
-        chain, chain_label = _get_or_build_chain()
-        global _LAST_USED_MODEL
-        _LAST_USED_MODEL = None
+        chain = _get_or_build_chain()
         result = chain.invoke({
             "title": (title or "")[:120],
             "content": content_for_llm,
@@ -504,21 +554,35 @@ def analyze_article_with_llm(title: str, raw_content: str, category: str = "뉴�
                 keywords = default_res["keywords"]
             return {
                 "summary_facts": str(result.get("summary_facts")).strip(),
-                "author_opinion": str(result.get("author_opinion") or "").strip(),
-                "stance_type": str(result.get("stance_type") or "중립").strip(),
-                "keywords": [str(k).strip() for k in keywords if str(k).strip()][:5],
-                "model_used": _LAST_USED_MODEL or chain_label,
+                "author_opinion": str(
+                    result.get("author_opinion") or ""
+                ).strip(),
+                "stance_type": str(
+                    result.get("stance_type") or "중립"
+                ).strip(),
+                "keywords": [
+                    str(k).strip() for k in keywords if str(k).strip()
+                ][:5],
+                "model_used": get_last_used_model() or "llm_router",
             }
     except Exception as e:
-        print(f"  [!] LangChain 체인 상세 에러: {type(e).__name__}: {e}", file=sys.stderr)
+        print(
+            f"  [!] LangChain 체인 상세 에러: {type(e).__name__}: {e}",
+            file=sys.stderr,
+        )
         if hasattr(e, "exceptions"):
             for i, sub in enumerate(e.exceptions, 1):
-                print(f"      └─ 폴백 #{i} 에러 ({type(sub).__name__}): {sub}", file=sys.stderr)
+                print(
+                    f"      └─ 폴백 #{i} 에러 ({type(sub).__name__}): {sub}",
+                    file=sys.stderr,
+                )
 
     return default_res
 
 
-def _compose_raw_content(rss_description: str, scraped_content: str, fallback_title: str) -> str:
+def _compose_raw_content(
+    rss_description: str, scraped_content: str, fallback_title: str
+) -> str:
     desc = (rss_description or "").strip()
     body = (scraped_content or "").strip()
     if body and desc:
@@ -530,7 +594,9 @@ def _compose_raw_content(rss_description: str, scraped_content: str, fallback_ti
 
 
 def _build_fallback_url(source_name: str, title: str, link: str) -> str:
-    digest = hashlib.sha256(f"{source_name}|{title}|{link}".encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha256(
+        f"{source_name}|{title}|{link}".encode("utf-8")
+    ).hexdigest()[:16]
     return f"rss://{source_name}/{digest}"
 
 
@@ -545,13 +611,21 @@ def _build_article_record(
     title = item["title"]
     link = item["link"]
     rss_summary = item["description"]
-    raw_content = _compose_raw_content(rss_summary, scraped.get("raw_content", ""), title)
+    raw_content = _compose_raw_content(
+        rss_summary, scraped.get("raw_content", ""), title
+    )
     author_name = item["author"] or scraped.get("author") or "기자 미상"
-    final_url = scraped.get("final_url") or link or _build_fallback_url(source_name, title, link)
+    final_url = (
+        scraped.get("final_url")
+        or link
+        or _build_fallback_url(source_name, title, link)
+    )
 
     return {
         "title": title,
-        "summary_facts": llm_result.get("summary_facts") or rss_summary or title,
+        "summary_facts": llm_result.get("summary_facts")
+        or rss_summary
+        or title,
         "author_opinion": llm_result.get("author_opinion") or "",
         "stance_type": llm_result.get("stance_type") or "중립",
         "category": category,
@@ -562,8 +636,10 @@ def _build_article_record(
         "published_at": item["published_at"],
         "thumbnail_url": scraped.get("thumbnail") or "",
         "raw_content": raw_content,
-        "content_hash": generate_content_hash(raw_content) if raw_content else None,
-        "model_version": llm_result.get("model_used", "groq:openai/gpt-oss-120b"),
+        "content_hash": (
+            generate_content_hash(raw_content) if raw_content else None
+        ),
+        "model_version": llm_result.get("model_used") or "llm_router",
         "metadata": {
             "collector": "rss_xml_bs4_trafilatura_langchain",
             "rss_feed_url": feed_url,
@@ -592,10 +668,21 @@ def crawl_and_save_rss(
     for feed_url in urls:
         if not feed_url:
             continue
-        print(f"\n[{source_name}] RSS 수집 시작 ({mode}): {feed_url}", file=sys.stderr)
+        print(
+            f"\n[{source_name}] RSS 수집 시작 ({mode}): {feed_url}",
+            file=sys.stderr,
+        )
         all_items = parse_rss_items(feed_url)
-        items = all_items[:limit] if (limit is not None and limit > 0) else all_items
-        print(f"  └─ 발견된 <item> 수: {len(all_items)}건 / 처리 대상: {len(items)}건", file=sys.stderr)
+        items = (
+            all_items[:limit]
+            if (limit is not None and limit > 0)
+            else all_items
+        )
+        print(
+            f"  └─ 발견된 <item> 수: {len(all_items)}건 / 처리 대상:"
+            f" {len(items)}건",
+            file=sys.stderr,
+        )
 
         existing_urls = _fetch_existing_urls_by_mode(
             [it.get("link", "") for it in items],
@@ -607,38 +694,72 @@ def crawl_and_save_rss(
         for idx, item in enumerate(items, start=1):
             link = (item.get("link") or "").strip()
             if link and (link in existing_urls or link in seen_in_feed):
-                print(f"  [{idx}/{len(items)}] 이미 처리된 링크 스킵: {item['title'][:35]}...", file=sys.stderr)
+                print(
+                    f"  [{idx}/{len(items)}] 이미 처리된 링크 스킵:"
+                    f" {item['title'][:35]}...",
+                    file=sys.stderr,
+                )
                 continue
             if link:
                 seen_in_feed.add(link)
 
-            print(f"  [{idx}/{len(items)}] link 접속 중: {item['title'][:35]}...", file=sys.stderr)
+            print(
+                f"  [{idx}/{len(items)}] link 접속 중: {item['title'][:35]}...",
+                file=sys.stderr,
+            )
             scraped = (
                 fetch_article_details(link)
                 if link
-                else {"raw_content": "", "author": "", "thumbnail": "", "final_url": ""}
+                else {
+                    "raw_content": "",
+                    "author": "",
+                    "thumbnail": "",
+                    "final_url": "",
+                }
             )
             final_url = (scraped.get("final_url") or "").strip()
-            if final_url and final_url != link and (final_url in existing_urls or final_url in seen_in_feed):
-                print(f"  [{idx}/{len(items)}] 최종 URL 중복 스킵: {item['title'][:35]}...", file=sys.stderr)
+            if (
+                final_url
+                and final_url != link
+                and (final_url in existing_urls or final_url in seen_in_feed)
+            ):
+                print(
+                    f"  [{idx}/{len(items)}] 최종 URL 중복 스킵:"
+                    f" {item['title'][:35]}...",
+                    file=sys.stderr,
+                )
                 continue
             if final_url:
                 seen_in_feed.add(final_url)
 
-            raw_content = _compose_raw_content(item["description"], scraped.get("raw_content", ""), item["title"])
-            llm_result = analyze_article_with_llm(item["title"], raw_content, category=category)
-            article_data = _build_article_record(item, scraped, llm_result, category, source_name, feed_url)
+            raw_content = _compose_raw_content(
+                item["description"],
+                scraped.get("raw_content", ""),
+                item["title"],
+            )
+            llm_result = analyze_article_with_llm(
+                item["title"], raw_content, category=category
+            )
+            article_data = _build_article_record(
+                item, scraped, llm_result, category, source_name, feed_url
+            )
 
             try:
-                _persist_article_by_mode(article_data, mode=mode, sqlite_path=sqlite_path)
+                _persist_article_by_mode(
+                    article_data, mode=mode, sqlite_path=sqlite_path
+                )
                 saved_count += 1
             except Exception as e:
-                print(f"  [!] 저장 오류 발생, 백업 로그에 기록합니다: {e}", file=sys.stderr)
+                print(
+                    f"  [!] 저장 오류 발생, 백업 로그에 기록합니다: {e}",
+                    file=sys.stderr,
+                )
                 _append_backup_record(article_data)
                 backup_count += 1
 
     print(
-        f"[{source_name}] ({mode}) 저장 완료: {saved_count}건 (백업 기록: {backup_count}건)",
+        f"[{source_name}] ({mode}) 저장 완료: {saved_count}건 (백업 기록:"
+        f" {backup_count}건)",
         file=sys.stderr,
     )
     return saved_count
@@ -658,9 +779,13 @@ def crawl_multiple_rss_sources(
         source_name = cfg["source_name"]
         category = cfg.get("category", "종합")
         if on_progress:
-            on_progress(f"{source_name}/{category} 수집 중 ({idx}/{total_sources})")
+            on_progress(
+                f"{source_name}/{category} 수집 중 ({idx}/{total_sources})"
+            )
 
-        effective_limit = cfg.get("limit") if cfg.get("limit") is not None else limit
+        effective_limit = (
+            cfg.get("limit") if cfg.get("limit") is not None else limit
+        )
         effective_mode = cfg.get("storage_mode") or storage_mode
         effective_sqlite = cfg.get("sqlite_path") or sqlite_path
         grand_total += crawl_and_save_rss(
@@ -676,7 +801,9 @@ def crawl_multiple_rss_sources(
 
 def _append_backup_record(record: dict):
     try:
-        backup_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup")
+        backup_dir = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "backup"
+        )
         os.makedirs(backup_dir, exist_ok=True)
         backup_path = os.path.join(backup_dir, "failed_db_inserts.jsonl")
         safe_record = {
@@ -688,5 +815,4 @@ def _append_backup_record(record: dict):
     except Exception as e:
         print(f"  [!] 백업 파일 기록 실패: {e}", file=sys.stderr)
 
-
-
+        

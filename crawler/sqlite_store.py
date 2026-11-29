@@ -23,90 +23,122 @@ DEFAULT_SQLITE_PATH = os.getenv(
 
 def _resolve_db_path(db_path: Optional[str] = None) -> str:
     cleaned = (db_path or "").strip()
-    return cleaned if cleaned else DEFAULT_SQLITE_PATH
+    target = cleaned if cleaned else DEFAULT_SQLITE_PATH
+    if not target.endswith((".sqlite", ".db", ".sqlite3")):
+        target = f"{target}.sqlite"
+    return target
 
 
-def get_sqlite_conn(db_path: Optional[str] = None, read_only: bool = False) -> sqlite3.Connection:
+def get_sqlite_conn(
+    db_path: Optional[str] = None,
+    read_only: bool = False,
+) -> sqlite3.Connection:
     target_path = _resolve_db_path(db_path)
+    parent = os.path.dirname(os.path.abspath(target_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
     if read_only:
-        conn = sqlite3.connect(f"file:{os.path.abspath(target_path)}?mode=ro", uri=True, timeout=15.0)
+        if not os.path.exists(target_path):
+            init_sqlite_db(target_path)
+        conn = sqlite3.connect(
+            f"file:{os.path.abspath(target_path)}?mode=ro",
+            uri=True,
+            timeout=15.0,
+        )
     else:
-        parent = os.path.dirname(os.path.abspath(target_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
         conn = sqlite3.connect(target_path, timeout=15.0)
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
+
     conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def init_sqlite_db(db_path: Optional[str] = None):
-    """database.py와 동일한 테이블·컬럼·인덱스 구조로 SQLite DB를 초기화합니다."""
-    conn = get_sqlite_conn(db_path=db_path, read_only=False)
-    cur = conn.cursor()
-    cur.executescript("""
-        CREATE TABLE IF NOT EXISTS categories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS sources (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS news_issues (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            issue_title TEXT NOT NULL,
-            representative_summary TEXT,
-            category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
-            keywords TEXT,
-            issue_hash TEXT UNIQUE,
-            published_at TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE TABLE IF NOT EXISTS news_perspectives (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            issue_id INTEGER REFERENCES news_issues(id) ON DELETE CASCADE,
-            source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL,
-
-            title TEXT NOT NULL,
-            author_name TEXT,
-            url TEXT UNIQUE NOT NULL,
-
-            summary_facts TEXT,
-            author_opinion TEXT,
-            stance_type TEXT DEFAULT '중립',
-
-            raw_content TEXT,
-            content_hash TEXT,
-            thumbnail_url TEXT,
-
-            processing_status TEXT DEFAULT 'COMPLETED',
-            model_version TEXT,
-            metadata TEXT,
-
-            published_at TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_issues_published_at ON news_issues(published_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_issues_category_id ON news_issues(category_id);
-        CREATE INDEX IF NOT EXISTS idx_perspectives_issue_id ON news_perspectives(issue_id);
-        CREATE INDEX IF NOT EXISTS idx_perspectives_source_id ON news_perspectives(source_id);
-        CREATE INDEX IF NOT EXISTS idx_perspectives_content_hash ON news_perspectives(content_hash);
-        CREATE INDEX IF NOT EXISTS idx_perspectives_published_at ON news_perspectives(published_at DESC);
-    """)
-    conn.commit()
-    cur.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-    conn.commit()
-    cur.close()
+def init_sqlite_db(db_path: Optional[str] = None) -> str:
+    """database.py와 동일한 테이블·컬럼·인덱스 구조로 SQLite DB를 생성·초기화합니다."""
+    target_path = _resolve_db_path(db_path)
+    conn = sqlite3.connect(target_path, timeout=15.0)
+    parent = os.path.dirname(os.path.abspath(target_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     conn.close()
+
+    conn = get_sqlite_conn(db_path=target_path, read_only=False)
+    cur = conn.cursor()
+    try:
+        cur.executescript("""
+            CREATE TABLE IF NOT EXISTS categories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS news_issues (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                issue_title TEXT NOT NULL,
+                representative_summary TEXT,
+                category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+                keywords TEXT,
+                issue_hash TEXT UNIQUE,
+                published_at TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS news_perspectives (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                issue_id INTEGER REFERENCES news_issues(id) ON DELETE CASCADE,
+                source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+
+                title TEXT NOT NULL,
+                author_name TEXT,
+                url TEXT UNIQUE NOT NULL,
+
+                summary_facts TEXT,
+                author_opinion TEXT,
+                stance_type TEXT DEFAULT '중립',
+
+                raw_content TEXT,
+                content_hash TEXT,
+                thumbnail_url TEXT,
+
+                processing_status TEXT DEFAULT 'COMPLETED',
+                model_version TEXT,
+                metadata TEXT,
+
+                published_at TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_issues_published_at ON news_issues(published_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_issues_category_id ON news_issues(category_id);
+            CREATE INDEX IF NOT EXISTS idx_perspectives_issue_id ON news_perspectives(issue_id);
+            CREATE INDEX IF NOT EXISTS idx_perspectives_source_id ON news_perspectives(source_id);
+            CREATE INDEX IF NOT EXISTS idx_perspectives_content_hash ON news_perspectives(content_hash);
+            CREATE INDEX IF NOT EXISTS idx_perspectives_published_at ON news_perspectives(published_at DESC);
+        """)
+        conn.commit()
+        cur.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        conn.commit()
+    finally:
+        cur.close()
+        conn.close()
+    return target_path
+
+
+def ensure_sqlite_db(db_path: Optional[str] = None) -> str:
+    """SQLite 파일이 없으면 생성하고 스키마를 준비한 뒤 경로를 반환합니다."""
+    target_path = _resolve_db_path(db_path)
+    if not os.path.exists(target_path):
+        return init_sqlite_db(target_path)
+    return target_path
 
 
 def _normalize_dt_str(value: Any) -> str:
@@ -136,27 +168,33 @@ def _parse_json_dict(raw: Any) -> Dict[str, Any]:
 
 
 def url_exists_sqlite(url: str, db_path: Optional[str] = None) -> bool:
-    """database.py의 url_exists와 동일하게 URL 적재 여부를 확인합니다."""
+    """URL 적재 여부를 확인하며, DB 파일이 없으면 먼저 생성합니다."""
     clean_url = (url or "").strip()
-    target_path = _resolve_db_path(db_path)
-    if not clean_url or not os.path.exists(target_path):
+    target_path = ensure_sqlite_db(db_path)
+    if not clean_url:
         return False
 
     conn = get_sqlite_conn(db_path=target_path, read_only=True)
     cur = conn.cursor()
     try:
-        cur.execute("SELECT 1 FROM news_perspectives WHERE url = ? LIMIT 1;", (clean_url,))
+        cur.execute(
+            "SELECT 1 FROM news_perspectives WHERE url = ? LIMIT 1;",
+            (clean_url,),
+        )
         return cur.fetchone() is not None
     finally:
         cur.close()
         conn.close()
 
 
-def get_existing_urls_sqlite(urls: List[str], db_path: Optional[str] = None) -> set:
-    target_path = _resolve_db_path(db_path)
-    if not os.path.exists(target_path):
-        return set()
-    clean_urls = list({(u or "").strip() for u in (urls or []) if (u or "").strip()})
+def get_existing_urls_sqlite(
+    urls: List[str], db_path: Optional[str] = None
+) -> set:
+    """기존 URL 목록을 조회하며, DB 파일이 없으면 먼저 생성합니다."""
+    target_path = ensure_sqlite_db(db_path)
+    clean_urls = list(
+        {(u or "").strip() for u in (urls or []) if (u or "").strip()}
+    )
     if not clean_urls:
         return set()
 
@@ -164,7 +202,10 @@ def get_existing_urls_sqlite(urls: List[str], db_path: Optional[str] = None) -> 
     cur = conn.cursor()
     try:
         placeholders = ",".join(["?"] * len(clean_urls))
-        cur.execute(f"SELECT url FROM news_perspectives WHERE url IN ({placeholders});", clean_urls)
+        cur.execute(
+            f"SELECT url FROM news_perspectives WHERE url IN ({placeholders});",
+            clean_urls,
+        )
         return {row["url"] for row in cur.fetchall() if row["url"]}
     finally:
         cur.close()
@@ -236,7 +277,9 @@ def _find_matching_content_group_sq(
             meta = _parse_json_dict(row["metadata"])
             ref_emb = meta.get("embedding")
             if isinstance(ref_emb, list) and ref_emb:
-                emb_score = compute_vector_similarity(candidate_embedding, ref_emb)
+                emb_score = compute_vector_similarity(
+                    candidate_embedding, ref_emb
+                )
                 score = max(score, emb_score)
 
         if score >= threshold and score > best_score:
@@ -251,18 +294,25 @@ def _find_matching_content_group_sq(
     return best_match
 
 
-def save_news_article_sqlite(data: Dict[str, Any], db_path: Optional[str] = None):
+def save_news_article_sqlite(
+    data: Dict[str, Any], db_path: Optional[str] = None
+):
     """database.py의 save_news_article과 동일한 규칙으로 SQLite에 이슈 및 기자 관점을 적재합니다."""
-    target_path = _resolve_db_path(db_path)
-    init_sqlite_db(target_path)
+    target_path = ensure_sqlite_db(db_path)
     conn = get_sqlite_conn(db_path=target_path, read_only=False)
     cur = conn.cursor()
 
     raw = data.get("raw_content", "") or ""
     summary_facts = (data.get("summary_facts") or "").strip()
-    comparison_text = raw.strip() if len(raw.strip()) >= 30 else summary_facts
-    c_hash = generate_content_hash(comparison_text) if comparison_text else None
-    candidate_embedding = data.get("embedding") or (data.get("metadata") or {}).get("embedding")
+    comparison_text = (
+        raw.strip() if len(raw.strip()) >= 30 else summary_facts
+    )
+    c_hash = (
+        generate_content_hash(comparison_text) if comparison_text else None
+    )
+    candidate_embedding = data.get("embedding") or (
+        data.get("metadata") or {}
+    ).get("embedding")
 
     keywords = data.get("keywords", []) or []
     title = (data.get("title") or "제목 없음").strip()
@@ -273,8 +323,12 @@ def save_news_article_sqlite(data: Dict[str, Any], db_path: Optional[str] = None
     url = (data.get("url") or "").strip()
 
     try:
-        category_id = _get_or_create_master_id_sq(cur, "categories", data.get("category", "종합"))
-        source_id = _get_or_create_master_id_sq(cur, "sources", data.get("source", "기타언론"))
+        category_id = _get_or_create_master_id_sq(
+            cur, "categories", data.get("category", "종합")
+        )
+        source_id = _get_or_create_master_id_sq(
+            cur, "sources", data.get("source", "기타언론")
+        )
 
         matched = _find_matching_content_group_sq(
             cur=cur,
@@ -306,7 +360,13 @@ def save_news_article_sqlite(data: Dict[str, Any], db_path: Optional[str] = None
                        OR (issue_id = ? AND source_id = ? AND author_name = ? AND content_hash = ?)
                     LIMIT 1;
                     """,
-                    (url, matched_issue_id, source_id, author_name, effective_hash),
+                    (
+                        url,
+                        matched_issue_id,
+                        source_id,
+                        author_name,
+                        effective_hash,
+                    ),
                 )
                 existing_persp = cur.fetchone()
 
@@ -324,8 +384,16 @@ def save_news_article_sqlite(data: Dict[str, Any], db_path: Optional[str] = None
                     prev_meta = _parse_json_dict(existing_persp["metadata"])
                     prev_meta.update(merged_meta)
 
-                    new_author = author_name if (author_name and author_name != "기자 미상") else existing_author
-                    new_opinion = author_opinion if author_opinion else (existing_opinion or "")
+                    new_author = (
+                        author_name
+                        if (author_name and author_name != "기자 미상")
+                        else existing_author
+                    )
+                    new_opinion = (
+                        author_opinion
+                        if author_opinion
+                        else (existing_opinion or "")
+                    )
                     cur.execute(
                         """
                         UPDATE news_perspectives
@@ -381,7 +449,7 @@ def save_news_article_sqlite(data: Dict[str, Any], db_path: Optional[str] = None
                             effective_hash,
                             data.get("thumbnail_url", ""),
                             "COMPLETED",
-                            data.get("model_version", "groq:openai/gpt-oss-120b"),
+                            data.get("model_version", "llm_router"),
                             json.dumps(merged_meta, ensure_ascii=False),
                             published_at,
                         ),
@@ -412,7 +480,9 @@ def save_news_article_sqlite(data: Dict[str, Any], db_path: Optional[str] = None
                 published_at,
             ),
         )
-        cur.execute("SELECT id FROM news_issues WHERE issue_hash = ?;", (i_hash,))
+        cur.execute(
+            "SELECT id FROM news_issues WHERE issue_hash = ?;", (i_hash,)
+        )
         issue_id = cur.fetchone()["id"]
 
         cur.execute(
@@ -448,8 +518,10 @@ def save_news_article_sqlite(data: Dict[str, Any], db_path: Optional[str] = None
                 c_hash,
                 data.get("thumbnail_url", ""),
                 "COMPLETED",
-                data.get("model_version", "groq:openai/gpt-oss-120b"),
-                json.dumps(_parse_json_dict(data.get("metadata")), ensure_ascii=False),
+                data.get("model_version", "llm_router"),
+                json.dumps(
+                    _parse_json_dict(data.get("metadata")), ensure_ascii=False
+                ),
                 published_at,
             ),
         )
@@ -466,26 +538,23 @@ def save_news_article_sqlite(data: Dict[str, Any], db_path: Optional[str] = None
 
 
 def clean_old_news_sqlite(days: int = 7, db_path: Optional[str] = None):
-    """database.py의 clean_old_news와 동일하게 7일 경과 데이터를 정리합니다."""
-    target_path = _resolve_db_path(db_path)
-    if not os.path.exists(target_path):
-        return
-
+    """오래된 이슈 및 관점 데이터를 정리하며, DB 파일이 없으면 먼저 생성합니다."""
+    target_path = ensure_sqlite_db(db_path)
     conn = get_sqlite_conn(db_path=target_path, read_only=False)
     cur = conn.cursor()
-    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    cutoff = (datetime.now() - timedelta(days=days)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
     try:
         cur.execute(
             "DELETE FROM news_perspectives WHERE published_at < ? OR created_at < ?;",
             (cutoff, cutoff),
         )
         deleted = cur.rowcount or 0
-        cur.execute(
-            """
+        cur.execute("""
             DELETE FROM news_issues
             WHERE id NOT IN (SELECT DISTINCT issue_id FROM news_perspectives WHERE issue_id IS NOT NULL);
-            """
-        )
+        """)
         conn.commit()
         if deleted > 0:
             conn.execute("VACUUM;")
@@ -498,15 +567,17 @@ def clean_old_news_sqlite(days: int = 7, db_path: Optional[str] = None):
         cur.close()
         conn.close()
 
-def compact_old_raw_contents_sqlite(days: int = 2, db_path: Optional[str] = None):
-    """database.py의 compact_old_raw_contents와 동일하게 오래된 원문을 비워 용량을 절약합니다."""
-    target_path = _resolve_db_path(db_path)
-    if not os.path.exists(target_path):
-        return
 
+def compact_old_raw_contents_sqlite(
+    days: int = 2, db_path: Optional[str] = None
+):
+    """오래된 원문을 비워 용량을 절약하며, DB 파일이 없으면 먼저 생성합니다."""
+    target_path = ensure_sqlite_db(db_path)
     conn = get_sqlite_conn(db_path=target_path, read_only=False)
     cur = conn.cursor()
-    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    cutoff = (datetime.now() - timedelta(days=days)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
     try:
         cur.execute(
             """
@@ -543,17 +614,22 @@ def update_perspective_sqlite(
         "issue_id",
         "processing_status",
     }
-    clean_updates = {k: v for k, v in (updates or {}).items() if k in allowed_fields}
+    clean_updates = {
+        k: v for k, v in (updates or {}).items() if k in allowed_fields
+    }
     if not clean_updates:
         return 0
 
     set_clause = ", ".join([f"{col} = ?" for col in clean_updates.keys()])
     params = list(clean_updates.values()) + [perspective_id]
 
-    conn = get_sqlite_conn(db_path=_resolve_db_path(db_path), read_only=False)
+    target_path = ensure_sqlite_db(db_path)
+    conn = get_sqlite_conn(db_path=target_path, read_only=False)
     cur = conn.cursor()
     try:
-        cur.execute(f"UPDATE news_perspectives SET {set_clause} WHERE id = ?;", params)
+        cur.execute(
+            f"UPDATE news_perspectives SET {set_clause} WHERE id = ?;", params
+        )
         affected = cur.rowcount
         conn.commit()
         return affected
@@ -576,17 +652,25 @@ def delete_perspectives_by_ids_sqlite(
             continue
         if isinstance(item, int) and item > 0:
             clean_ids.append(item)
-        elif isinstance(item, str) and item.strip().isdigit() and int(item.strip()) > 0:
+        elif (
+            isinstance(item, str)
+            and item.strip().isdigit()
+            and int(item.strip()) > 0
+        ):
             clean_ids.append(int(item.strip()))
 
     if not clean_ids:
         return 0
 
-    conn = get_sqlite_conn(db_path=_resolve_db_path(db_path), read_only=False)
+    target_path = ensure_sqlite_db(db_path)
+    conn = get_sqlite_conn(db_path=target_path, read_only=False)
     cur = conn.cursor()
     try:
         placeholders = ",".join(["?"] * len(clean_ids))
-        cur.execute(f"DELETE FROM news_perspectives WHERE id IN ({placeholders});", clean_ids)
+        cur.execute(
+            f"DELETE FROM news_perspectives WHERE id IN ({placeholders});",
+            clean_ids,
+        )
         deleted = cur.rowcount
         cur.execute("""
             DELETE FROM news_issues
@@ -605,17 +689,16 @@ def delete_perspectives_by_ids_sqlite(
         cur.close()
         conn.close()
 
+
 def _run_vacuum_and_checkpoint(db_path: str, do_vacuum: bool = True) -> None:
-    if not os.path.exists(db_path):
-        return
-    conn = sqlite3.connect(db_path, timeout=15.0, isolation_level=None)
+    target_path = ensure_sqlite_db(db_path)
+    conn = sqlite3.connect(target_path, timeout=15.0, isolation_level=None)
     try:
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         if do_vacuum:
             conn.execute("VACUUM;")
     except sqlite3.OperationalError:
-        # 다른 연결이 사용 중이거나 VACUUM 불가 상태여도 삭제 작업 자체는 유지
         pass
     finally:
         conn.close()
@@ -626,12 +709,14 @@ def delete_old_records_sqlite(
     db_path: Optional[str] = None,
 ) -> int:
     """특정 기준 시각 이전의 오래된 데이터를 일부 삭제합니다."""
-    target_path = _resolve_db_path(db_path)
+    target_path = ensure_sqlite_db(db_path)
     cutoff = _normalize_dt_str(older_than_iso)
     conn = get_sqlite_conn(db_path=target_path, read_only=False)
     cur = conn.cursor()
     try:
-        cur.execute("DELETE FROM news_perspectives WHERE published_at < ?;", (cutoff,))
+        cur.execute(
+            "DELETE FROM news_perspectives WHERE published_at < ?;", (cutoff,)
+        )
         deleted = cur.rowcount or 0
         cur.execute("""
             DELETE FROM news_issues
@@ -655,7 +740,7 @@ def clear_all_sqlite_data(
     vacuum: bool = True,
     recreate_file: bool = False,
 ):
-    """전체 데이터를 삭제합니다. recreate_file=True면 파일 자체를 지우고 스키마만 새로 만듭니다."""
+    """전체 데이터를 삭제합니다. recreate_file=True면 파일 재생성 후 스키마를 만듭니다."""
     target_path = _resolve_db_path(db_path)
     if recreate_file:
         for suffix in ("", "-wal", "-shm"):
@@ -665,10 +750,7 @@ def clear_all_sqlite_data(
         init_sqlite_db(target_path)
         return
 
-    if not os.path.exists(target_path):
-        init_sqlite_db(target_path)
-        return
-
+    ensure_sqlite_db(target_path)
     conn = get_sqlite_conn(db_path=target_path, read_only=False)
     cur = conn.cursor()
     try:
@@ -688,13 +770,17 @@ def clear_all_sqlite_data(
         conn.close()
 
     _run_vacuum_and_checkpoint(target_path, do_vacuum=vacuum)
-def checkpoint_sqlite(db_path: Optional[str] = None, mode: str = "TRUNCATE") -> None:
+
+
+def checkpoint_sqlite(
+    db_path: Optional[str] = None, mode: str = "TRUNCATE"
+) -> None:
     """WAL 변경 사항을 본체 .sqlite 파일에 즉시 반영하고 WAL 파일을 비웁니다."""
-    target_path = _resolve_db_path(db_path)
-    if not os.path.exists(target_path):
-        return
+    target_path = ensure_sqlite_db(db_path)
     valid_modes = {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}
-    ckpt_mode = mode.upper() if mode and mode.upper() in valid_modes else "TRUNCATE"
+    ckpt_mode = (
+        mode.upper() if mode and mode.upper() in valid_modes else "TRUNCATE"
+    )
     conn = sqlite3.connect(target_path, timeout=15.0)
     try:
         conn.execute("PRAGMA busy_timeout=5000;")
@@ -702,3 +788,8 @@ def checkpoint_sqlite(db_path: Optional[str] = None, mode: str = "TRUNCATE") -> 
         conn.commit()
     finally:
         conn.close()
+
+
+if __name__ == "__main__":
+    created_path = init_sqlite_db()
+    print(f"=== SQLite 데이터베이스 초기화 완료: {created_path} ===")
