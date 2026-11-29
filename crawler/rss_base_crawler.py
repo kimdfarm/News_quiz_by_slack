@@ -31,7 +31,7 @@ if BASE_DIR not in sys.path:
 try:
     from slack.llm_router import get_last_used_model, get_router_llm
 except ImportError:
-    from llm_router import get_last_used_model, get_router_llm
+    from slack.llm_router import get_last_used_model, get_router_llm
 
 _raw_sqlite_name = os.path.basename(
     (os.getenv("NEWS_SQLITE_PATH") or "news_store.sqlite").strip()
@@ -815,4 +815,3 @@ def _append_backup_record(record: dict):
     except Exception as e:
         print(f"  [!] 백업 파일 기록 실패: {e}", file=sys.stderr)
 
-        

@@ -1,15 +1,30 @@
 import json
 import os
 import re
-import sys
 from typing import Any, Callable, Dict, List, Optional
 
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_groq import ChatGroq
-import requests
+
+try:
+    from slack.llm_router import extract_json, invoke_llm_with_fallback
+except ImportError:
+    from llm_router import extract_json, invoke_llm_with_fallback
 
 load_dotenv()
+
+try:
+    from crawler.news.rss_sources import load_press_rss_map
+    from crawler.news.storage_mode_config import (
+        is_mode_only_request,
+        resolve_storage_mode_for_request,
+    )
+except ImportError:
+    from rss_sources import load_press_rss_map
+    from storage_mode_config import (
+        is_mode_only_request,
+        resolve_storage_mode_for_request,
+    )
 
 try:
     from crawler.news.rss_sources import load_press_rss_map
@@ -137,80 +152,51 @@ def _infer_llm_plan(
     catalog_text = "\n".join(catalog_lines)
 
     system_prompt = (
-    "당신은 RSS 뉴스 수집 요청을 분석해 등록된 RSS 소스 목록과 유연하게 매칭하는 플래너입니다.\n"
-    "제공된 '등록된 RSS 소스 목록'의 키(source_name) 이름과 분야(category)를 보고 "
-    "사용자 요청 의도에 가장 알맞은 소스들을 선택해 유효한 JSON만 출력하세요.\n\n"
-    "출력 스키마:\n"
-    "{\n"
-    '  "default_limit": null,\n'
-    '  "configs": [\n'
-    '    {"source_name": "목록의 정확한 source_name", "category": "카테고리", "limit": null}\n'
-    "  ],\n"
-    '  "unsupported_items": ["목록에 없어 RSS로 제공할 수 없는 요청 항목"]\n'
-    "}\n\n"
-    "판단 원칙:\n"
-    "1. 요청에 '전부', '모두', '전체' 등 제한 없이 피드 내 항목을 가져오려는 의도가 있으면 "
-    "limit와 default_limit을 작은 숫자로 고정하지 말고 null로 판단하세요.\n"
-    "2. 요청에 구체적인 숫자가 있으면 그 개수를 limit와 default_limit에 반영하세요.\n"
-    "3. 개수도 없고 제한 없는 수집 의도도 아닌 일반 요청일 때만 문맥에 맞게 적당한 개수를 정하세요.\n"
-    "4. 특정 분야(예: IT, 경제, 정치, 스포츠 등)나 키워드가 있으면 목록에서 해당 분야/키워드와 관련된 "
-    "source_name과 category를 우선 선택하세요.\n"
-    "5. 등록된 RSS 목록에 없는 주제는 unsupported_items에 넣으세요."
-)
+        "당신은 RSS 뉴스 수집 요청을 분석해 등록된 RSS 소스 목록과 유연하게 매칭하는 플래너입니다.\n"
+        "제공된 '등록된 RSS 소스 목록'의 키(source_name) 이름과 분야(category)를 보고 "
+        "사용자 요청 의도에 가장 알맞은 소스들을 선택해 유효한 JSON만 출력하세요.\n\n"
+        "출력 스키마:\n"
+        "{\n"
+        '  "default_limit": null,\n'
+        '  "configs": [\n'
+        '    {"source_name": "목록의 정확한 source_name", "category": "카테고리", "limit": null}\n'
+        "  ],\n"
+        '  "unsupported_items": ["목록에 없어 RSS로 제공할 수 없는 요청 항목"]\n'
+        "}\n\n"
+        "판단 원칙:\n"
+        "1. 요청에 '전부', '모두', '전체' 등 제한 없이 피드 내 항목을 가져오려는 의도가 있으면 "
+        "limit와 default_limit을 작은 숫자로 고정하지 말고 null로 판단하세요.\n"
+        "2. 요청에 구체적인 숫자가 있으면 그 개수를 limit와 default_limit에 반영하세요.\n"
+        "3. 개수도 없고 제한 없는 수집 의도도 아닌 일반 요청일 때만 문맥에 맞게 적당한 개수를 정하세요.\n"
+        "4. 특정 분야(예: IT, 경제, 정치, 스포츠 등)나 키워드가 있으면 목록에서 해당 분야/키워드와 관련된 "
+        "source_name과 category를 우선 선택하세요.\n"
+        "5. 등록된 RSS 목록에 없는 주제는 unsupported_items에 넣으세요."
+    )
     user_prompt = (
         f"등록된 RSS 소스 목록:\n{catalog_text}\n\n"
         f"사용자 요청: {request_text}"
     )
 
-    plan_max_tokens = int(os.getenv("PLAN_MAX_TOKENS", "1400"))
-    messages = [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
-    groq_api_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    plan_max_tokens = min(int(os.getenv("PLAN_MAX_TOKENS", "600")), 1000)
+    prefer_local = (
+        (os.getenv("PREFER_LOCAL_LLM") or "false").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    messages = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=user_prompt),
+    ]
 
-    # 1) 상용 Groq 모델 큐 우선 실행
-    if groq_api_key:
-        for model_name in _get_groq_model_queue():
-            try:
-                llm = ChatGroq(
-                    model=model_name,
-                    api_key=groq_api_key,
-                    temperature=0.1,
-                    max_tokens=plan_max_tokens,
-                )
-                resp = llm.invoke(messages)
-                raw = resp.content if isinstance(resp.content, str) else str(resp.content)
-                parsed = _extract_json_block(raw)
-                if parsed and isinstance(parsed.get("configs"), list):
-                    return parsed
-            except Exception as e:
-                print(f"[!] plan_sources Groq({model_name}) 실패: {e}", file=sys.stderr)
-
-    # 2) Groq가 안 될 때만 로컬 Ollama에 gemma3:4b 존재 여부 확인 후 호출
-    ollama_model = (os.getenv("OLLAMA_MODEL") or "gemma3:4b").strip()
-    ollama_base_url = (os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434").strip()
-
-    if not _is_ollama_model_available(ollama_model, ollama_base_url):
-        print(
-            f"[i] 로컬 Ollama에 '{ollama_model}' 모델이 없어 로컬 실행을 건너뜁니다.",
-            file=sys.stderr,
-        )
-        return None
-
-    try:
-        ollama_llm = ChatOllama(
-            model=ollama_model,
-            base_url=ollama_base_url,
-            temperature=0.1,
-        )
-        resp = ollama_llm.invoke(messages)
-        raw = resp.content if isinstance(resp.content, str) else str(resp.content)
-        parsed = _extract_json_block(raw)
-        if parsed and isinstance(parsed.get("configs"), list):
-            return parsed
-    except Exception as e:
-        print(f"[!] plan_sources Ollama({ollama_model}) 호출 실패: {e}", file=sys.stderr)
-
+    raw = invoke_llm_with_fallback(
+        messages=messages,
+        temperature=0.1,
+        max_tokens=plan_max_tokens,
+        prefer_local=prefer_local,
+    )
+    parsed = extract_json(raw or "")
+    if parsed and isinstance(parsed.get("configs"), list):
+        return parsed
     return None
-
 
 def _build_status_message(configs: List[Dict[str, Any]], unsupported_items: List[str]) -> str:
     unsupported_clean = [str(x).strip() for x in (unsupported_items or []) if str(x).strip()]

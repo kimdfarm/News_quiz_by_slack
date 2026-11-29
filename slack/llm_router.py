@@ -90,25 +90,32 @@ def is_ollama_enabled() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
+def _is_excluded_model(model_name: str) -> bool:
+    low = (model_name or "").strip().lower()
+    return not low or low.startswith("qwen") or "/qwen" in low
+
+
 def get_groq_models() -> List[str]:
     raw_list = (os.getenv("GROQ_MODELS") or "").strip()
     if raw_list:
-        models = [m.strip() for m in raw_list.split(",") if m.strip()]
+        models = [
+            m.strip()
+            for m in raw_list.split(",")
+            if m.strip() and not _is_excluded_model(m)
+        ]
         if models:
             return list(dict.fromkeys(models))
 
+    candidates = [
+        (os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b").strip(),
+        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-20b",
+    ]
     return list(
         dict.fromkeys(
-            m.strip()
-            for m in [
-                (os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b").strip(),
-                "llama-3.3-70b-versatile",
-                "openai/gpt-oss-20b",
-            ]
-            if m and m.strip()
+            m for m in candidates if m and not _is_excluded_model(m)
         )
     )
-
 
 def _is_ollama_model_available(
     model_name: str, base_url: str, timeout: float = 1.5

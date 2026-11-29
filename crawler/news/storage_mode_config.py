@@ -1,14 +1,22 @@
 import json
 import os
-import re
-import sys
 from typing import Any, Dict, Optional, Tuple
 
-import requests
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_groq import ChatGroq
-from langchain_ollama import ChatOllama
+
+try:
+    from slack.llm_router import extract_json, invoke_llm_with_fallback
+except ImportError:
+    from slack.llm_router import extract_json, invoke_llm_with_fallback
+
+load_dotenv()
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(os.path.dirname(BASE_DIR))
+STATE_FILE_PATH = os.path.join(PROJECT_ROOT, "storage_mode_state.json")
+
+VALID_MODES = ("postgres", "sqlite")
 
 load_dotenv()
 
@@ -136,8 +144,8 @@ def _infer_storage_intent_with_llm(request_text: str) -> Optional[Dict[str, Any]
         '{"target_mode": "sqlite" | "postgres" | null, "mode_only": true | false}\n\n'
         "판별 기준:\n"
         "1. 사용자가 저장 위치/방식/DB를 바꾸려 하면 target_mode를 정하세요.\n"
-        "   - sqlite, 로컬 파일, 파일 저장 등 -> \"sqlite\"\n"
-        "   - postgres, postgresql, neon, 네온 DB, db, 디비, 데이터베이스 등 -> \"postgres\"\n"
+        '   - sqlite, 로컬 파일, 파일 저장 등 -> "sqlite"\n'
+        '   - postgres, postgresql, neon, 네온 DB, db, 디비, 데이터베이스 등 -> "postgres"\n'
         "   - 저장소 변경 의도가 전혀 없으면 -> null\n"
         "2. mode_only:\n"
         "   - 저장소 변경만 요청하고 뉴스 수집/크롤링/퀴즈 조회 등 다른 작업 요청이 없으면 true\n"
@@ -148,46 +156,17 @@ def _infer_storage_intent_with_llm(request_text: str) -> Optional[Dict[str, Any]
         HumanMessage(content=f"사용자 요청: {text}"),
     ]
 
-    groq_api_key = (os.getenv("GROQ_API_KEY") or "").strip()
-    if groq_api_key:
-        for model_name in _get_groq_models():
-            try:
-                llm = ChatGroq(
-                    model=model_name,
-                    api_key=groq_api_key,
-                    temperature=0.0,
-                    max_tokens=200,
-                )
-                resp = llm.invoke(messages)
-                raw = resp.content if isinstance(resp.content, str) else str(resp.content)
-                parsed = _extract_json_dict(raw)
-                if parsed is not None:
-                    return parsed
-            except Exception as e:
-                print(f"[!] storage_mode_config Groq({model_name}) 실패: {e}", file=sys.stderr)
-
-    ollama_model = (os.getenv("OLLAMA_MODEL") or "gemma3:4b").strip()
-    ollama_base_url = (os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434").strip()
-    if not _is_ollama_model_available(ollama_model, ollama_base_url):
-        print(
-            f"[i] 로컬 Ollama에 '{ollama_model}' 모델이 없어 가동하지 않습니다.",
-            file=sys.stderr,
-        )
-        return None
-
-    try:
-        ollama_llm = ChatOllama(
-            model=ollama_model,
-            base_url=ollama_base_url,
-            temperature=0.0,
-        )
-        resp = ollama_llm.invoke(messages)
-        raw = resp.content if isinstance(resp.content, str) else str(resp.content)
-        return _extract_json_dict(raw)
-    except Exception as e:
-        print(f"[!] storage_mode_config Ollama({ollama_model}) 실패: {e}", file=sys.stderr)
-        return None
-
+    prefer_local = (
+        (os.getenv("PREFER_LOCAL_LLM") or "false").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    raw = invoke_llm_with_fallback(
+        messages=messages,
+        temperature=0.0,
+        max_tokens=200,
+        prefer_local=prefer_local,
+    )
+    return extract_json(raw or "")
 
 def analyze_storage_request(request_text: str) -> Tuple[Optional[str], bool]:
     """
