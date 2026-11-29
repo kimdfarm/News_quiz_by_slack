@@ -18,13 +18,51 @@ def get_db_connection():
     return psycopg2.connect(os.getenv("DATABASE_URL"))
 
 
+def _should_use_sqlite_for_init() -> bool:
+    db_url = (os.getenv("DATABASE_URL") or "").strip()
+    try:
+        from crawler.news.storage_mode_config import (
+            get_persisted_storage_mode,
+            normalize_storage_mode,
+        )
+    except ImportError:
+        try:
+            from news.storage_mode_config import (
+                get_persisted_storage_mode,
+                normalize_storage_mode,
+            )
+        except ImportError:
+            return not db_url
+
+    env_mode = normalize_storage_mode(os.getenv("STORAGE_MODE") or os.getenv("NEWS_STORAGE_MODE"))
+    if env_mode == "sqlite":
+        return True
+    if env_mode == "postgres":
+        return False
+
+    persisted = get_persisted_storage_mode()
+    if persisted == "sqlite":
+        return True
+    return not db_url
+
+
+def _init_sqlite_fallback() -> str:
+    try:
+        from sqlite_store import init_sqlite_db
+    except ImportError:
+        from crawler.sqlite_store import init_sqlite_db
+    return init_sqlite_db()
+
+
 def init_db():
     """
     이슈 중심 정규화 스키마 초기화:
-    1. categories, sources (마스터 테이블 - 공간 절약)
-    2. news_issues (기사/이슈 내용 마스터)
-    3. news_perspectives (기자/언론사별 의견 및 연계 상세)
+    SQLite 모드(또는 DATABASE_URL 미설정)면 구조만 있는 .sqlite 파일을 생성하고,
+    PostgreSQL 모드면 기존 PostgreSQL 스키마를 초기화합니다.
     """
+    if _should_use_sqlite_for_init():
+        return _init_sqlite_fallback()
+
     conn = get_db_connection()
     cur = conn.cursor()
 
@@ -93,7 +131,7 @@ def init_db():
     conn.commit()
     cur.close()
     conn.close()
-
+    return None
 
 def normalize_text_for_comparison(text: str) -> str:
     """비교기(해시/유사도)용 텍스트 정규화: 공백·기호·메타 문구 정리."""
@@ -472,11 +510,18 @@ def url_exists(url: str) -> bool:
         conn.close()
 
 
-
 if __name__ == "__main__":
-    print("=== 🚀 Neon PostgreSQL 데이터베이스 초기화 시작 ===")
-    try:
-        init_db()
-        print("=== ✨ 데이터베이스 스키마(테이블 및 인덱스) 생성 완료! ===")
-    except Exception as e:
-        print(f"=== ❌ 데이터베이스 초기화 실패: {e} ===")
+    if _should_use_sqlite_for_init():
+        print("=== SQLite 스키마 초기화 시작 ===")
+        try:
+            created_path = init_db()
+            print(f"=== SQLite 파일 및 테이블 구조 생성 완료: {created_path} ===")
+        except Exception as e:
+            print(f"=== SQLite 초기화 실패: {e} ===")
+    else:
+        print("=== 🚀 Neon PostgreSQL 데이터베이스 초기화 시작 ===")
+        try:
+            init_db()
+            print("=== ✨ 데이터베이스 스키마(테이블 및 인덱스) 생성 완료! ===")
+        except Exception as e:
+            print(f"=== ❌ 데이터베이스 초기화 실패: {e} ===")
