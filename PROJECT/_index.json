@@ -1,264 +1,30 @@
 {
   "threads": {
-    "1795749828.433379": {
-      "quiz_id": "quiz_1882780b4a",
+    "1795958286.682959": {
+      "quiz_id": "quiz_ec20adeabf",
       "topic": "AI",
       "file": "AI.json",
       "channel_id": "C0C5QEAQYBH"
     },
-    "1795749923.767539": {
-      "quiz_id": "quiz_ccef4309f8",
-      "topic": "AI",
-      "file": "AI.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795750861.067529": {
-      "quiz_id": "quiz_a1f3024423",
-      "topic": "AI",
-      "file": "AI.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795751651.084229": {
-      "quiz_id": "quiz_e2cfb48c38",
-      "topic": "AI",
-      "file": "AI.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795864956.068929": {
-      "quiz_id": "quiz_8e9c1fb3e9",
-      "topic": "IT",
-      "file": "IT.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795866232.778489": {
-      "quiz_id": "quiz_600f7d2d2a",
-      "topic": "IT",
-      "file": "IT.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795866889.379729": {
-      "quiz_id": "quiz_af92f21468",
-      "topic": "IT",
-      "file": "IT.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795867496.594889": {
-      "quiz_id": "quiz_696f70f21f",
-      "topic": "등과",
-      "file": "등과.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795875134.348689": {
-      "quiz_id": "quiz_9bbc3cbb53",
-      "topic": "태양광",
-      "file": "태양광.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795875381.134379": {
-      "quiz_id": "quiz_f15c94ecfd",
-      "topic": "IT",
-      "file": "IT.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795876470.823319": {
-      "quiz_id": "quiz_e9a0f15419",
-      "topic": "AI",
-      "file": "AI.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795877848.859439": {
-      "quiz_id": "quiz_cdc3d1a3c4",
-      "topic": "AI",
-      "file": "AI.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795879347.054299": {
-      "quiz_id": "quiz_2a3d7281cb",
-      "topic": "ai",
-      "file": "ai.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795879686.011739": {
-      "quiz_id": "quiz_829f59b24d",
-      "topic": "ai",
-      "file": "ai.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795882986.127099": {
-      "quiz_id": "quiz_7ff4fcc1ec",
-      "topic": "ai",
-      "file": "ai.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795915588.961829": {
-      "quiz_id": "quiz_8470ebb958",
-      "topic": "AI",
-      "file": "AI.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795917120.398019": {
-      "quiz_id": "quiz_23096cc36e",
-      "topic": "IT 보안 사고",
-      "file": "IT_보안_사고.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795920381.368059": {
-      "quiz_id": "quiz_fee1ff8cd5",
-      "topic": "IT",
-      "file": "IT.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795920444.570969": {
-      "quiz_id": "quiz_fa732c0679",
-      "topic": "AI",
-      "file": "AI.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1795920632.658639": {
-      "quiz_id": "quiz_2612159cf5",
+    "1795958546.991409": {
+      "quiz_id": "quiz_7be7113c6f",
       "topic": "AI",
       "file": "AI.json",
       "channel_id": "C0C5QEAQYBH"
     }
   },
   "quizzes": {
-    "quiz_5e169b7b13": {
-      "topic": "언론 관점 비교",
-      "file": "언론_관점_비교.json",
-      "question_type": "multi_perspective",
-      "langsmith_project": "quiz-언론_관점_비교-f2f0"
-    },
-    "quiz_78eecfe5e1": {
-      "topic": "AI",
-      "file": "AI.json",
-      "question_type": "multi_perspective",
-      "langsmith_project": "quiz-AI-6422"
-    },
-    "quiz_b24d6d32a5": {
+    "quiz_ec20adeabf": {
       "topic": "AI",
       "file": "AI.json",
       "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-9252"
+      "langsmith_project": "quiz-AI-b91b"
     },
-    "quiz_1882780b4a": {
-      "topic": "AI",
-      "file": "AI.json",
-      "question_type": "multi_perspective",
-      "langsmith_project": "quiz-AI-73df"
-    },
-    "quiz_ccef4309f8": {
+    "quiz_7be7113c6f": {
       "topic": "AI",
       "file": "AI.json",
       "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-61d2"
-    },
-    "quiz_a1f3024423": {
-      "topic": "AI",
-      "file": "AI.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-9eb9"
-    },
-    "quiz_e2cfb48c38": {
-      "topic": "AI",
-      "file": "AI.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-9eb9"
-    },
-    "quiz_8e9c1fb3e9": {
-      "topic": "IT",
-      "file": "IT.json",
-      "question_type": "multi_perspective",
-      "langsmith_project": "quiz-IT-a1bb"
-    },
-    "quiz_600f7d2d2a": {
-      "topic": "IT",
-      "file": "IT.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-IT-8aa2"
-    },
-    "quiz_af92f21468": {
-      "topic": "IT",
-      "file": "IT.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-IT-8a44"
-    },
-    "quiz_696f70f21f": {
-      "topic": "등과",
-      "file": "등과.json",
-      "question_type": "multi_perspective",
-      "langsmith_project": "quiz-random_multi_perspective-f104"
-    },
-    "quiz_9bbc3cbb53": {
-      "topic": "태양광",
-      "file": "태양광.json",
-      "question_type": "fact_check_trap",
-      "langsmith_project": "quiz-random_fact_check_trap-6f89"
-    },
-    "quiz_f15c94ecfd": {
-      "topic": "IT",
-      "file": "IT.json",
-      "question_type": "custom_rubric_essay",
-      "langsmith_project": "quiz-IT-143b"
-    },
-    "quiz_e9a0f15419": {
-      "topic": "AI",
-      "file": "AI.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-f9ef"
-    },
-    "quiz_cdc3d1a3c4": {
-      "topic": "AI",
-      "file": "AI.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-b3d2"
-    },
-    "quiz_2a3d7281cb": {
-      "topic": "ai",
-      "file": "ai.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-ai-c6c2"
-    },
-    "quiz_829f59b24d": {
-      "topic": "ai",
-      "file": "ai.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-ai-d7f0"
-    },
-    "quiz_7ff4fcc1ec": {
-      "topic": "ai",
-      "file": "ai.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-ai-6d12"
-    },
-    "quiz_8470ebb958": {
-      "topic": "AI",
-      "file": "AI.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-7e0a"
-    },
-    "quiz_23096cc36e": {
-      "topic": "IT 보안 사고",
-      "file": "IT_보안_사고.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-IT_보안_사고-05a4"
-    },
-    "quiz_fee1ff8cd5": {
-      "topic": "IT",
-      "file": "IT.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-IT-143b"
-    },
-    "quiz_fa732c0679": {
-      "topic": "AI",
-      "file": "AI.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-7e0a"
-    },
-    "quiz_2612159cf5": {
-      "topic": "AI",
-      "file": "AI.json",
-      "question_type": "multi_perspective",
-      "langsmith_project": "quiz-AI-7e0a"
+      "langsmith_project": "quiz-AI-b91b"
     }
   }
 }

@@ -20,12 +20,11 @@ from crawler.news.plan_sources_from_request import get_rss_crawling_guide, parse
 from slack.llm_router import choose_mcp_tool
 from slack.quiz_handler import (
     handle_quiz_db_manage,
+    handle_quiz_essay_modal_open,
+    handle_quiz_essay_modal_submit,
     handle_quiz_generate,
     handle_quiz_ui_submit,
     try_handle_quiz_thread_reply,
-    handle_quiz_essay_modal_open,
-    handle_quiz_essay_modal_submit,
-    
 )
 from slack.schedule_worker import (
     build_schedule_request_with_llm,
@@ -37,6 +36,7 @@ from slack.schedule_worker import (
 from slack.storage_file_ops import handle_storage_action, process_slack_files
 from sqlite_store import init_sqlite_db
 from storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_backend
+
 load_dotenv()
 
 
@@ -135,8 +135,20 @@ def handle_mention(event, say, client):
         )
         return
 
-    if tool == "manage_quiz_project_db":
-        handle_quiz_db_manage(event=event, chosen=chosen, say=say, client=client)
+    if tool in (
+        "manage_quiz_project_db",
+        "list_project_quiz_jsons",
+        "delete_project_quiz_items",
+        "extract_project_quiz_fields",
+    ):
+        handle_quiz_db_manage(
+            event=event,
+            user_text=user_text,
+            chosen=chosen,
+            say=say,
+            client=client,
+            mcp_tools=mcp_tools,
+        )
         return
 
     handle_storage_action(
@@ -149,6 +161,7 @@ def handle_mention(event, say, client):
         mcp_tools=mcp_tools,
     )
 
+
 @app.action("quiz_choice_select")
 def handle_quiz_radio_select(ack):
     ack()
@@ -158,6 +171,8 @@ def handle_quiz_radio_select(ack):
 def handle_quiz_submit_button(ack, body, client):
     ack()
     handle_quiz_ui_submit(body=body, client=client)
+
+
 @app.action("quiz_essay_modal_open")
 def handle_essay_modal_open_action(ack, body, client):
     ack()

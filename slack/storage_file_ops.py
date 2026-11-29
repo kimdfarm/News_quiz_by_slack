@@ -2,7 +2,7 @@ import json
 import os
 import tempfile
 import threading
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import requests
 
@@ -12,12 +12,38 @@ from slack.llm_router import (
     resolve_backend_value_with_llm,
     resolve_positive_int_with_llm,
 )
+from slack.quiz_handler import import_quiz_json_to_project
 from storage_backend import DEFAULT_SQLITE_PATH, import_sqlite_file_data
 
 _IMPORT_LOCK = threading.Lock()
 
 
-def download_slack_file(file_info: Dict[str, Any]) -> str:
+def _is_json_attachment(
+    file_info: Dict[str, Any], raw_bytes: Optional[bytes] = None
+) -> bool:
+    name = (
+        str(file_info.get("name") or file_info.get("title") or "")
+        .strip()
+        .lower()
+    )
+    filetype = str(file_info.get("filetype") or "").strip().lower()
+    mimetype = str(file_info.get("mimetype") or "").strip().lower()
+    if name.endswith(".json") or filetype == "json" or "json" in mimetype:
+        return True
+    if raw_bytes:
+        stripped = raw_bytes.lstrip()
+        if stripped.startswith(b"{") or stripped.startswith(b"["):
+            try:
+                json.loads(raw_bytes.decode("utf-8"))
+                return True
+            except Exception:
+                return False
+    return False
+
+
+def download_slack_file(
+    file_info: Dict[str, Any], suffix: str = ".sqlite"
+) -> str:
     url = file_info.get("url_private_download") or file_info.get("url_private")
     if not url:
         raise ValueError("Slack 파일 다운로드 URL이 없어요.")
@@ -25,12 +51,13 @@ def download_slack_file(file_info: Dict[str, Any]) -> str:
     bot_token = (os.environ.get("SLACK_BOT_TOKEN") or "").strip()
     resp = requests.get(
         url,
-        headers={"Authorization": f"Bearer {bot_token}"},
+        headers={"Authorization": f"Bearer {bot_token}"} if bot_token else {},
         timeout=30,
     )
     resp.raise_for_status()
 
-    fd, tmp_path = tempfile.mkstemp(prefix="slack_import_", suffix=".sqlite")
+    safe_suffix = suffix if suffix.startswith(".") else f".{suffix}"
+    fd, tmp_path = tempfile.mkstemp(prefix="slack_import_", suffix=safe_suffix)
     try:
         with os.fdopen(fd, "wb") as tmp_f:
             tmp_f.write(resp.content)
@@ -41,16 +68,76 @@ def download_slack_file(file_info: Dict[str, Any]) -> str:
     return tmp_path
 
 
-def process_slack_files(attached_files: List[Dict[str, Any]], say: Any) -> None:
+def _format_quiz_import_output(orig_name: str, result: Dict[str, Any]) -> str:
+    status = result.get("status")
+    if status == "error":
+        return (
+            f"🚫 *퀴즈 JSON 반영 차단* (`{orig_name}`)\n"
+            f"• 사유: {result.get('message')}\n"
+            f"• `PROJECT/` JSON 데이터는 변경되지 않았어요."
+        )
+
+    inserted_ids = result.get("inserted_ids") or []
+    skipped_dups = result.get("skipped_duplicates") or []
+    rejected = result.get("rejected") or []
+
+    lines = [
+        f"📥 *PROJECT 퀴즈 JSON 반영 완료* (`{orig_name}`)",
+        f"• 신규 저장: *{result.get('inserted_count', 0)}건* `{inserted_ids}`",
+    ]
+    if skipped_dups:
+        lines.append(f"• 중복 건너뜀: `{skipped_dups}`")
+    if rejected:
+        err_preview = "; ".join(
+            f"[{r.get('index')}] {', '.join(r.get('errors') or [])}"
+            for r in rejected[:5]
+        )
+        lines.append(
+            f"⚠️ *구조 오류로 제외됨 ({len(rejected)}건)*: {err_preview}"
+        )
+    return "\n".join(lines)
+
+
+def process_slack_files(
+    attached_files: List[Dict[str, Any]],
+    say: Any,
+    fallback_topic: Optional[str] = None,
+    overwrite: bool = False,
+) -> List[Dict[str, Any]]:
     if not attached_files:
-        return
+        return []
+
+    quiz_import_results: List[Dict[str, Any]] = []
 
     with _IMPORT_LOCK:
         for file_info in attached_files:
+            if not isinstance(file_info, dict):
+                continue
             orig_name = file_info.get("name") or "uploaded_file"
+            is_json_hint = _is_json_attachment(file_info)
             tmp_path = None
             try:
-                tmp_path = download_slack_file(file_info)
+                tmp_path = download_slack_file(
+                    file_info,
+                    suffix=".json" if is_json_hint else ".sqlite",
+                )
+                raw_bytes = None
+                if not is_json_hint and os.path.exists(tmp_path):
+                    with open(tmp_path, "rb") as f:
+                        raw_bytes = f.read(4096)
+
+                if is_json_hint or _is_json_attachment(
+                    file_info, raw_bytes=raw_bytes
+                ):
+                    quiz_res = import_quiz_json_to_project(
+                        raw_json_or_path=tmp_path,
+                        fallback_topic=fallback_topic,
+                        overwrite=overwrite,
+                    )
+                    quiz_import_results.append(quiz_res)
+                    say(text=_format_quiz_import_output(orig_name, quiz_res))
+                    continue
+
                 result = import_sqlite_file_data(
                     uploaded_sqlite_path=tmp_path,
                     target_sqlite_path=DEFAULT_SQLITE_PATH,
@@ -81,12 +168,21 @@ def process_slack_files(attached_files: List[Dict[str, Any]], say: Any) -> None:
                     )
                 )
             else:
-                say(text=f"⚠️ 복원 실패 (`{orig_name}`): {result.get('message')}")
+                say(
+                    text=(
+                        f"⚠️ 복원 실패 (`{orig_name}`): {result.get('message')}"
+                    )
+                )
+
+    return quiz_import_results
 
 
 def format_sync_result(data: dict, direction_label: str) -> str:
     if data.get("status") != "ok":
-        return f"⚠️ 동기화 실패 ({direction_label}): {data.get('message', '알 수 없는 오류')}"
+        return (
+            f"⚠️ 동기화 실패 ({direction_label}):"
+            f" {data.get('message', '알 수 없는 오류')}"
+        )
 
     limit_val = data.get("limit")
     limit_text = f"최근 {limit_val}건" if limit_val else "전체"
@@ -108,18 +204,33 @@ def handle_storage_action(
     mcp_tools: Any,
 ) -> None:
     if tool == "set_storage_backend":
-        target_mode = resolve_backend_value_with_llm(chosen.get("storage_backend"), user_text=user_text)
+        target_mode = resolve_backend_value_with_llm(
+            chosen.get("storage_backend"), user_text=user_text
+        )
         if not target_mode:
-            cur = json.loads(mcp_tools.get_storage_status(sqlite_path=DEFAULT_SQLITE_PATH)).get("active_backend")
+            cur = json.loads(
+                mcp_tools.get_storage_status(sqlite_path=DEFAULT_SQLITE_PATH)
+            ).get("active_backend")
             target_mode = "postgres" if cur == "sqlite" else "sqlite"
         data = json.loads(mcp_tools.set_storage_backend(target_mode))
-        say(text=f"✅ 저장소 백엔드를 `{data.get('STORAGE_BACKEND')}`로 변경했어요.")
+        say(
+            text=(
+                f"✅ 저장소 백엔드를 `{data.get('STORAGE_BACKEND')}`로"
+                " 변경했어요."
+            )
+        )
         return
 
     if tool == "export_sqlite_file":
-        info = json.loads(mcp_tools.export_sqlite_file(sqlite_path=DEFAULT_SQLITE_PATH))
+        info = json.loads(
+            mcp_tools.export_sqlite_file(sqlite_path=DEFAULT_SQLITE_PATH)
+        )
         if info.get("status") != "ok":
-            say(text=f"❌ {info.get('message') or 'SQLite 파일을 찾지 못했어요.'}")
+            say(
+                text=(
+                    f"❌ {info.get('message') or 'SQLite 파일을 찾지 못했어요.'}"
+                )
+            )
             return
         file_path = info["file_path"]
         filename = info.get("filename") or "news_store.sqlite"
@@ -130,14 +241,19 @@ def handle_storage_action(
                 file=file_path,
                 filename=filename,
                 title=filename,
-                initial_comment=f"📦 `{filename}` ({size_kb} KB) 파일을 추출했어요. 클릭해서 다운로드하세요.",
+                initial_comment=(
+                    f"📦 `{filename}` ({size_kb} KB) 파일을 추출했어요."
+                    " 클릭해서 다운로드하세요."
+                ),
             )
         except Exception as e:
             say(text=f"❌ Slack 파일 업로드 실패: {e}")
         return
 
     if tool == "get_storage_status":
-        data = json.loads(mcp_tools.get_storage_status(sqlite_path=DEFAULT_SQLITE_PATH))
+        data = json.loads(
+            mcp_tools.get_storage_status(sqlite_path=DEFAULT_SQLITE_PATH)
+        )
         active_mode = (data.get("active_backend") or "미확인").strip().lower()
         mode_label = (
             f"`{active_mode}` (파일 저장중)"
@@ -167,9 +283,21 @@ def handle_storage_action(
         return
 
     if tool == "get_storage_stats":
-        raw_backend = resolve_backend_value_with_llm(chosen.get("target_backend"), user_text=user_text)
-        explicit_keywords = ("sqlite", "파일", "로컬", "postgres", "postgresql", "neon", "네온")
-        has_explicit_backend = any(k in (user_text or "").lower() for k in explicit_keywords)
+        raw_backend = resolve_backend_value_with_llm(
+            chosen.get("target_backend"), user_text=user_text
+        )
+        explicit_keywords = (
+            "sqlite",
+            "파일",
+            "로컬",
+            "postgres",
+            "postgresql",
+            "neon",
+            "네온",
+        )
+        has_explicit_backend = any(
+            k in (user_text or "").lower() for k in explicit_keywords
+        )
         target_backend = raw_backend if has_explicit_backend else None
         data = json.loads(
             mcp_tools.get_storage_stats(
@@ -190,18 +318,31 @@ def handle_storage_action(
                 text=(
                     f"📈 *저장소 통계*\n"
                     f"• 대상 저장소: {backend_label}\n"
-                    f"• 상태: {data.get('message') or '통계를 불러올 수 없어요.'}"
+                    f"• 상태:"
+                    f" {data.get('message') or '통계를 불러올 수 없어요.'}"
                 )
             )
             return
 
         by_source = data.get("by_source") or []
         by_category = data.get("by_category") or []
-        src_text = ", ".join(f"{x['name']} {x['count']}건" for x in by_source) if by_source else "데이터 없음"
-        cat_text = ", ".join(f"{x['name']} {x['count']}건" for x in by_category) if by_category else "데이터 없음"
+        src_text = (
+            ", ".join(f"{x['name']} {x['count']}건" for x in by_source)
+            if by_source
+            else "데이터 없음"
+        )
+        cat_text = (
+            ", ".join(f"{x['name']} {x['count']}건" for x in by_category)
+            if by_category
+            else "데이터 없음"
+        )
         oldest = data.get("oldest_published_at") or "없음"
         latest = data.get("latest_published_at") or "없음"
-        period_text = f"`{oldest}` ~ `{latest}`" if (oldest != "없음" and latest != "없음") else f"`{latest}`"
+        period_text = (
+            f"`{oldest}` ~ `{latest}`"
+            if (oldest != "없음" and latest != "없음")
+            else f"`{latest}`"
+        )
         say(
             text=(
                 f"📈 *저장소 통계*\n"
@@ -215,7 +356,9 @@ def handle_storage_action(
         return
 
     if tool == "sync_sqlite_to_postgres":
-        sync_limit = resolve_positive_int_with_llm(chosen.get("limit"), user_text=user_text, default=None)
+        sync_limit = resolve_positive_int_with_llm(
+            chosen.get("limit"), user_text=user_text, default=None
+        )
         data = json.loads(
             mcp_tools.sync_sqlite_to_postgres(
                 limit=sync_limit,
@@ -226,7 +369,9 @@ def handle_storage_action(
         return
 
     if tool == "sync_postgres_to_sqlite":
-        sync_limit = resolve_positive_int_with_llm(chosen.get("limit"), user_text=user_text, default=None)
+        sync_limit = resolve_positive_int_with_llm(
+            chosen.get("limit"), user_text=user_text, default=None
+        )
         data = json.loads(
             mcp_tools.sync_postgres_to_sqlite(
                 limit=sync_limit,
@@ -242,7 +387,8 @@ def handle_storage_action(
         delete_all_val = (
             raw_delete_all
             if isinstance(raw_delete_all, bool)
-            else str(raw_delete_all or "").strip().lower() in ("true", "1", "yes")
+            else str(raw_delete_all or "").strip().lower()
+            in ("true", "1", "yes")
         )
         target_backend = resolve_backend_value_with_llm(
             clean_str_arg(merged.get("target_backend")),
@@ -257,27 +403,40 @@ def handle_storage_action(
             source_val = clean_str_arg(merged.get("source"))
             category_val = clean_str_arg(merged.get("category"))
             keyword_val = clean_str_arg(merged.get("keyword"))
-            days_val = resolve_positive_int_with_llm(merged.get("days"), user_text=user_text, default=None)
-            limit_val = resolve_positive_int_with_llm(merged.get("limit"), user_text=user_text, default=None)
-            raw_order = str(clean_str_arg(merged.get("order")) or "").strip().lower()
+            days_val = resolve_positive_int_with_llm(
+                merged.get("days"), user_text=user_text, default=None
+            )
+            limit_val = resolve_positive_int_with_llm(
+                merged.get("limit"), user_text=user_text, default=None
+            )
+            raw_order = (
+                str(clean_str_arg(merged.get("order")) or "").strip().lower()
+            )
             order_val = "oldest" if raw_order in ("oldest", "asc") else "newest"
 
-        data = json.loads(
-            mcp_tools.delete_news_records(
-                source=source_val,
-                category=category_val,
-                keyword=keyword_val,
-                days=days_val,
-                limit=limit_val,
-                order=order_val,
-                delete_all=delete_all_val,
-                target_backend=target_backend,
-                sqlite_path=DEFAULT_SQLITE_PATH,
+        data = (
+            json.loads(
+                mcp_tools.delete_news_records(
+                    source=source_val,
+                    category=category_val,
+                    keyword=keyword_val,
+                    days=days_val,
+                    limit=limit_val,
+                    order=order_val,
+                    delete_all=delete_all_val,
+                    target_backend=target_backend,
+                    sqlite_path=DEFAULT_SQLITE_PATH,
+                )
+                or "{}"
             )
-            or "{}"
         )
         if not isinstance(data, dict) or data.get("status") != "ok":
-            say(text=f"⚠️ 삭제 처리 안내: {data.get('message') if isinstance(data, dict) else '삭제할 수 없었어요.'}")
+            say(
+                text=(
+                    "⚠️ 삭제 처리 안내:"
+                    f" {data.get('message') if isinstance(data, dict) else '삭제할 수 없었어요.'}"
+                )
+            )
             return
 
         cond_parts = []
@@ -297,8 +456,10 @@ def handle_storage_action(
 
         say(
             text=(
-                f"🗑️ *뉴스 삭제 완료* (`{data.get('backend') or '알 수 없음'}`)\n"
-                f"• 적용 조건: {', '.join(cond_parts) if cond_parts else '지정 조건'}\n"
+                "🗑️ *뉴스 삭제 완료*"
+                f" (`{data.get('backend') or '알 수 없음'}`)\n"
+                f"• 적용 조건:"
+                f" {', '.join(cond_parts) if cond_parts else '지정 조건'}\n"
                 f"• 삭제된 기사 수: *{int(data.get('deleted_count') or 0)}건*"
             )
         )

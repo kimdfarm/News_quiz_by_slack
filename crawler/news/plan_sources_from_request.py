@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import sys
 from typing import Any, Callable, Dict, List, Optional
 
 from dotenv import load_dotenv
@@ -10,7 +11,7 @@ try:
     from slack.llm_router import extract_json, invoke_llm_with_fallback
 except ImportError:
     from llm_router import extract_json, invoke_llm_with_fallback
-
+import requests
 load_dotenv()
 
 try:
@@ -154,14 +155,15 @@ def _infer_llm_plan(
     system_prompt = (
         "당신은 RSS 뉴스 수집 요청을 분석해 등록된 RSS 소스 목록과 유연하게 매칭하는 플래너입니다.\n"
         "제공된 '등록된 RSS 소스 목록'의 키(source_name) 이름과 분야(category)를 보고 "
-        "사용자 요청 의도에 가장 알맞은 소스들을 선택해 유효한 JSON만 출력하세요.\n\n"
+        "사용자 요청 의도에 가장 알맞은 소스들을 선택해 오직 순수 JSON 객체 1개만 출력하세요.\n"
+        "마크다운 코드블록(```)이나 부가 설명은 절대 쓰지 마세요.\n\n"
         "출력 스키마:\n"
         "{\n"
         '  "default_limit": null,\n'
         '  "configs": [\n'
         '    {"source_name": "목록의 정확한 source_name", "category": "카테고리", "limit": null}\n'
         "  ],\n"
-        '  "unsupported_items": ["목록에 없어 RSS로 제공할 수 없는 요청 항목"]\n'
+        '  "unsupported_items": []\n'
         "}\n\n"
         "판단 원칙:\n"
         "1. 요청에 '전부', '모두', '전체' 등 제한 없이 피드 내 항목을 가져오려는 의도가 있으면 "
@@ -179,23 +181,29 @@ def _infer_llm_plan(
 
     plan_max_tokens = min(int(os.getenv("PLAN_MAX_TOKENS", "600")), 1000)
     prefer_local = (
-        (os.getenv("PREFER_LOCAL_LLM") or "false").strip().lower()
-        in ("1", "true", "yes", "on")
+        (os.getenv("PREFER_LOCAL_LLM") or "true").strip().lower()
+        not in ("0", "false", "no", "off")
     )
     messages = [
         SystemMessage(content=system_prompt),
         HumanMessage(content=user_prompt),
     ]
 
-    raw = invoke_llm_with_fallback(
-        messages=messages,
-        temperature=0.1,
-        max_tokens=plan_max_tokens,
-        prefer_local=prefer_local,
-    )
-    parsed = extract_json(raw or "")
-    if parsed and isinstance(parsed.get("configs"), list):
-        return parsed
+    for pref in ([prefer_local, False] if prefer_local else [False]):
+        raw = invoke_llm_with_fallback(
+            messages=messages,
+            temperature=0.0,
+            max_tokens=plan_max_tokens,
+            prefer_local=pref,
+        )
+        parsed = extract_json(raw or "")
+        if isinstance(parsed, dict) and isinstance(parsed.get("configs"), list):
+            return parsed
+        print(
+            f"[DEBUG] _infer_llm_plan 파싱 실패 (prefer_local={pref}): raw={raw!r}",
+            file=sys.stderr,
+        )
+
     return None
 
 def _build_status_message(configs: List[Dict[str, Any]], unsupported_items: List[str]) -> str:

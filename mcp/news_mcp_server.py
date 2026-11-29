@@ -4,7 +4,8 @@ import os
 import sys
 import traceback
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _ROOT_DIR = os.path.dirname(_THIS_DIR)
@@ -25,13 +26,13 @@ from database import get_db_connection
 from sqlite_store import checkpoint_sqlite, get_sqlite_conn, init_sqlite_db
 from storage_backend import (
     DEFAULT_SQLITE_PATH,
+    delete_news_by_filter,
     fetch_recent_news,
     get_active_storage_backend,
     normalize_storage_backend,
     set_active_storage_backend,
     sync_postgres_to_sqlite as _sync_pg_to_sq,
     sync_sqlite_to_postgres as _sync_sq_to_pg,
-    delete_news_by_filter,
 )
 
 mcp = MCPServer("news-quiz-mcp")
@@ -41,6 +42,11 @@ from QUIZ.quiz_engine import (
     QuizProjectDBMS,
     format_quiz_for_slack,
     generate_and_save_quiz_with_graph,
+)
+from project_quiz_mcp import (
+    delete_project_quizzes,
+    extract_project_quiz_values,
+    query_project_quizzes,
 )
 
 _QUIZ_DBMS = QuizProjectDBMS(base_dir=os.path.join(_ROOT_DIR, "PROJECT"))
@@ -142,8 +148,6 @@ def manage_quiz_project_db(
     return json.dumps({"status": "error", "message": f"지원하지 않는 action: {action}"}, ensure_ascii=False)
 
 
-
-
 def _resolve_sqlite_target(sqlite_path: Optional[str] = None) -> str:
     raw = (sqlite_path or os.getenv("NEWS_SQLITE_PATH") or DEFAULT_SQLITE_PATH).strip()
     if not os.path.isabs(raw) and not os.path.exists(raw):
@@ -165,7 +169,6 @@ def set_storage_backend(storage_backend: str) -> str:
         },
         ensure_ascii=False,
     )
-
 
 
 @mcp.tool()
@@ -257,6 +260,7 @@ def export_sqlite_file(sqlite_path: Optional[str] = None) -> str:
         },
         ensure_ascii=False,
     )
+
 
 @mcp.tool()
 def get_storage_status(sqlite_path: Optional[str] = None) -> str:
@@ -387,7 +391,6 @@ def get_storage_stats(
             ensure_ascii=False,
         )
 
-    # postgres
     db_url = (os.getenv("DATABASE_URL") or "").strip()
     if not db_url:
         return json.dumps(
@@ -475,9 +478,7 @@ def sync_sqlite_to_postgres(
     limit: Optional[int] = None,
     sqlite_path: Optional[str] = None,
 ) -> str:
-    """로컬 SQLite(news_store.sqlite)의 기사를 Neon DB(PostgreSQL)로 동기화합니다.
-    limit을 지정하면 최근 N건만, 지정하지 않으면 전체를 대상으로 하며 중복 URL은 건너뜁니다.
-    """
+    """로컬 SQLite(news_store.sqlite)의 기사를 Neon DB(PostgreSQL)로 동기화합니다."""
     result = _sync_sq_to_pg(limit=limit, sqlite_path=_resolve_sqlite_target(sqlite_path))
     return json.dumps(result, ensure_ascii=False)
 
@@ -487,11 +488,10 @@ def sync_postgres_to_sqlite(
     limit: Optional[int] = None,
     sqlite_path: Optional[str] = None,
 ) -> str:
-    """Neon DB(PostgreSQL)의 기사를 로컬 SQLite(news_store.sqlite)로 동기화합니다.
-    limit을 지정하면 최근 N건만, 지정하지 않으면 전체를 대상으로 하며 중복 URL은 건너뜁니다.
-    """
+    """Neon DB(PostgreSQL)의 기사를 로컬 SQLite(news_store.sqlite)로 동기화합니다."""
     result = _sync_pg_to_sq(limit=limit, sqlite_path=_resolve_sqlite_target(sqlite_path))
     return json.dumps(result, ensure_ascii=False)
+
 
 @mcp.tool()
 def delete_news_records(
@@ -519,6 +519,7 @@ def delete_news_records(
     )
     return json.dumps(result, ensure_ascii=False)
 
+
 @mcp.tool()
 def get_recent_news_for_quiz(
     category: str = "경제",
@@ -540,7 +541,60 @@ def get_recent_news_for_quiz(
     return json.dumps(result, ensure_ascii=False)
 
 
+@mcp.tool()
+def list_project_quiz_jsons(
+    topic: Optional[str] = None,
+    quiz_id: Optional[str] = None,
+    keyword: Optional[str] = None,
+    limit: int = 20,
+) -> str:
+    """PROJECT/ 폴더의 퀴즈 JSON 파일 및 records 항목을 조회합니다."""
+    res = query_project_quizzes(
+        topic=topic,
+        quiz_id=quiz_id,
+        keyword_in_text=keyword,
+        limit=limit,
+    )
+    return json.dumps({"status": "ok", **res}, ensure_ascii=False)
 
+
+@mcp.tool()
+def delete_project_quiz_items(
+    quiz_id: Optional[str] = None,
+    topic: Optional[str] = None,
+    delete_file: bool = False,
+    dry_run: bool = False,
+    delete_all: bool = False,
+) -> str:
+    """PROJECT/ 폴더에서 quiz_id, topic 또는 delete_all 기준으로 퀴즈 항목(또는 파일)을 삭제합니다."""
+    res = delete_project_quizzes(
+        quiz_id=quiz_id,
+        topic=topic,
+        delete_entire_topic_file=delete_file,
+        dry_run=dry_run,
+        delete_all=delete_all,
+    )
+    return json.dumps({"status": "ok", **res}, ensure_ascii=False)
+
+@mcp.tool()
+def extract_project_quiz_fields(
+    topic: Optional[str] = None,
+    quiz_id: Optional[str] = None,
+    fields: Optional[List[str]] = None,
+    save_to_file: bool = True,
+    output_path: Optional[str] = None,
+    limit: int = 100,
+) -> str:
+    """PROJECT/ 퀴즈 JSON에서 조건에 맞는 전체 JSON 레코드를 추출하고 .json 파일로 저장합니다."""
+    res = extract_project_quiz_values(
+        fields=fields,
+        topic=topic,
+        quiz_id=quiz_id,
+        limit=limit,
+        save_to_file=save_to_file,
+        output_path=output_path,
+    )
+    return json.dumps({"status": "ok", **res}, ensure_ascii=False)
 
 if __name__ == "__main__":
     current_backend = get_active_storage_backend()

@@ -10,6 +10,9 @@ try:
 except ImportError:
     from slack.llm_router import extract_json, invoke_llm_with_fallback
 
+import re
+import requests
+
 load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -157,9 +160,9 @@ def _infer_storage_intent_with_llm(request_text: str) -> Optional[Dict[str, Any]
     ]
 
     prefer_local = (
-        (os.getenv("PREFER_LOCAL_LLM") or "false").strip().lower()
-        in ("1", "true", "yes", "on")
-    )
+    (os.getenv("PREFER_LOCAL_LLM") or "true").strip().lower()
+    not in ("0", "false", "no", "off")
+)
     raw = invoke_llm_with_fallback(
         messages=messages,
         temperature=0.0,

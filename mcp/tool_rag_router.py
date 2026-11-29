@@ -273,6 +273,125 @@ MCP_TOOL_REGISTRY: List[Dict[str, Any]] = [
             "template_style": "csat_2col | standard_workbook",
         },
     },
+    {
+        "tool": "list_project_quiz_jsons",
+        "group": "content",
+        "intent_tags": ["조회", "목록", "찾기", "확인", "보기"],
+        "tags": ["project", "json", "퀴즈", "문제", "주제", "quiz_id"],
+        "description": "PROJECT/ 폴더의 퀴즈 JSON 파일 목록과 저장된 퀴즈 항목을 조건(topic, quiz_id, keyword)으로 조회한다.",
+        "examples": [
+            "PROJECT에 있는 퀴즈 json 목록 보여줘",
+            "AI 주제로 저장된 문제 조회해줘",
+        ],
+        "schema": {
+            "tool": "list_project_quiz_jsons",
+            "topic": "주제명 | null",
+            "quiz_id": "퀴즈 ID | null",
+            "keyword": "검색어 | null",
+            "limit": "정수 (기본 20)",
+        },
+    },
+    {
+        "tool": "delete_project_quiz_items",
+        "group": "content",
+        "intent_tags": ["삭제", "지워", "제거", "없애"],
+        "tags": ["project", "json", "퀴즈", "문제", "quiz_id", "주제"],
+        "description": "PROJECT/ 폴더에서 quiz_id 또는 topic 기준으로 저장된 퀴즈 항목이나 JSON 파일을 삭제한다.",
+        "examples": [
+            "PROJECT에서 quiz_abc123 문제 삭제해줘",
+            "AI 퀴즈 json 파일 지워줘",
+        ],
+        "schema": {
+            "tool": "delete_project_quiz_items",
+            "quiz_id": "퀴즈 ID | null",
+            "topic": "주제명 | null",
+            "delete_file": "boolean (기본 false)",
+            "dry_run": "boolean (기본 false)",
+        },
+    },
+    {
+        "tool": "extract_project_quiz_fields",
+        "group": "content",
+        "intent_tags": ["추출", "뽑아", "가져와", "필드", "값"],
+        "tags": ["project", "json", "정답", "해설", "선택지", "문제", "키"],
+        "description": "PROJECT/ 퀴즈 JSON 레코드에서 지정한 필드 경로(예: questions[0].stem, questions[0].choices, questions[0].answer) 값만 추출한다.",
+        "examples": [
+            "AI 퀴즈 json에서 문제랑 정답만 추출해줘",
+            "저장된 퀴즈 선택지와 해설 값 뽑아줘",
+        ],
+        "schema": {
+            "tool": "extract_project_quiz_fields",
+            "fields": ["추출할 필드 경로 리스트"],
+            "topic": "주제명 | null",
+            "quiz_id": "퀴즈 ID | null",
+            "limit": "정수 (기본 30)",
+        },
+    },
+    {
+        "tool": "list_project_quiz_jsons",
+        "group": "content",
+        "intent_tags": ["조회", "목록", "찾기", "확인", "보기"],
+        "tags": ["project", "json", "records", "퀴즈", "문제", "주제", "quiz_id"],
+        "description": (
+            "PROJECT/ 폴더(_index.json 제외)의 주제별 JSON 파일과 records 배열 내 퀴즈 항목을 "
+            "topic, quiz_id, keyword 조건으로 조회한다."
+        ),
+        "examples": [
+            "PROJECT에 있는 퀴즈 json 목록 보여줘",
+            "AI 주제로 저장된 문제 조회해줘",
+            "quiz_546a0481ce 항목 찾아줘",
+        ],
+        "schema": {
+            "tool": "list_project_quiz_jsons",
+            "topic": "주제명 | null",
+            "quiz_id": "퀴즈 ID | null",
+            "keyword": "검색어 | null",
+            "limit": "정수 (기본 20)",
+        },
+    },
+    {
+        "tool": "delete_project_quiz_items",
+        "group": "content",
+        "intent_tags": ["삭제", "지워", "제거", "없애"],
+        "tags": ["project", "json", "records", "퀴즈", "문제", "quiz_id", "주제"],
+        "description": (
+            "PROJECT/ 폴더의 주제별 JSON(records 배열)에서 quiz_id 또는 topic 기준으로 "
+            "퀴즈 레코드나 파일을 삭제하고 _index.json 메타데이터도 정리한다."
+        ),
+        "examples": [
+            "PROJECT에서 quiz_546a0481ce 문제 삭제해줘",
+            "태양광 퀴즈 json 파일 지워줘",
+        ],
+        "schema": {
+            "tool": "delete_project_quiz_items",
+            "quiz_id": "퀴즈 ID | null",
+            "topic": "주제명 | null",
+            "delete_file": "boolean (기본 false)",
+            "dry_run": "boolean (기본 false)",
+        },
+    },
+    {
+        "tool": "extract_project_quiz_fields",
+        "group": "content",
+        "intent_tags": ["추출", "뽑아", "가져와", "필드", "값"],
+        "tags": ["project", "json", "records", "questions", "정답", "해설", "선택지", "문제", "루브릭"],
+        "description": (
+            "PROJECT/ 퀴즈 JSON의 records 레코드에서 지정한 필드 경로"
+            "(예: quiz_id, title, questions[0].stem, questions[0].choices, questions[0].answer, "
+            "questions[0].explanation, rubric)의 값만 추출한다."
+        ),
+        "examples": [
+            "AI 퀴즈 json에서 문제랑 정답만 추출해줘",
+            "IT 보안 사고 퀴즈의 선택지, 정답 인덱스, 해설 값 뽑아줘",
+        ],
+        "schema": {
+            "tool": "extract_project_quiz_fields",
+            "fields": ["추출할 필드 경로 리스트"],
+            "topic": "주제명 | null",
+            "quiz_id": "퀴즈 ID | null",
+            "limit": "정수 (기본 30)",
+        },
+    },
 ]
 
 GROUP_HINTS: Dict[str, Set[str]] = {

@@ -1546,11 +1546,7 @@ def format_quiz_for_slack(
       rec.get("is_essay")
   )
 
-  saved_str = (
-      os.path.relpath(result["saved_path"])
-      if result.get("saved_path")
-      else "미저장"
-  )
+  saved_str = _safe_relpath(result.get("saved_path"))
   lines = [
       (
           f"📝 *[퀴즈 생성 완료]* `{rec.get('topic')}` | 유형:"
@@ -1666,3 +1662,11 @@ def build_quiz_slack_blocks(
     ])
 
   return blocks
+
+def _safe_relpath(path_str: Optional[str]) -> str:
+    if not path_str:
+        return "미저장"
+    try:
+        return os.path.relpath(path_str)
+    except ValueError:
+        return path_str
