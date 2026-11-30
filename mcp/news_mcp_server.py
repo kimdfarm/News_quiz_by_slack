@@ -67,7 +67,7 @@ def _server_fetch_articles(keyword: Optional[str], limit: int) -> List[Dict[str,
 def _server_llm_call(prompt: str, max_tokens: int = 1500) -> Optional[str]:
     # news_mcp_server 단독 호출 시에도 동작하도록 slack_llm_bot의 LLM 헬퍼를 지연 로드
     try:
-        from slack_llm_bot import _invoke_llm_with_fallback
+        from slack.slack_llm_bot import _invoke_llm_with_fallback
         from langchain_core.messages import HumanMessage
 
         out = _invoke_llm_with_fallback(
