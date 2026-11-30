@@ -179,6 +179,58 @@ def fetch_issues_for_rewrite_tool(
         "issues": issues,
     }
 
+def collect_selected_rss_for_slack(
+    channel: str,
+    mode: str,
+    selected_items: list[str],
+    limit: Optional[int] = None,
+    storage_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    수동 피커에서 선택된 이름(언론사/카테고리 키) 또는 카테고리 목록을
+    자연어 요청 문구로 변환해 2-메시지 수집 흐름을 실행합니다.
+    """
+    count_part = f" 각 {limit}개씩" if limit else ""
+    if mode == "category":
+        joined = ", ".join(f"{cat} 분야" for cat in selected_items)
+    else:
+        joined = ", ".join(selected_items)
+    request_text = f"{joined}{count_part} RSS 수집해줘"
+    return collect_rss_for_slack_tool(
+        request_text=request_text,
+        channel=channel,
+        thread_ts=None,
+        storage_mode=storage_mode,
+    )
+
+from slack.news_mcp.rss_picker_ui import open_rss_picker
+
+
+@mcp.tool()
+def open_rss_picker_for_slack_tool(
+    channel: str,
+    limit: Optional[int] = None,
+    storage_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    사용자가 RSS 언론사 또는 카테고리를 직접 고르려는 커스텀 선택 요청 시
+    Slack에 인터랙티브 선택 UI(1개 메시지)를 띄웁니다.
+    """
+    if not channel:
+        return {"status": "error", "message": "channel 값이 없습니다."}
+
+    open_rss_picker(
+        channel_id=channel,
+        client=None,
+        limit=limit,
+        storage_mode=storage_mode,
+    )
+    return {
+        "status": "ok",
+        "opened_picker": True,
+        "channel": channel,
+    }
+
 
 if __name__ == "__main__":
     mcp.run()

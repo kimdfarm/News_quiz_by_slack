@@ -4,7 +4,19 @@ import re
 import sys
 from typing import Any
 import threading
-from slack.news_mcp.slack_news_mcp_server import collect_rss_for_slack_tool
+from slack.news_mcp.slack_news_mcp_server import (
+    collect_rss_for_slack_tool,
+    collect_selected_rss_for_slack,
+)
+from slack.news_mcp.rss_picker_ui import (
+    LIMIT_MODAL_CALLBACK_ID,
+    expire_active_picker,
+    handle_rss_picker_action,
+    handle_rss_picker_limit_modal_submit,
+    open_rss_picker,
+    open_rss_picker_for_slack_tool,
+    open_rss_picker_limit_modal,
+)
 from dotenv import load_dotenv
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
@@ -106,6 +118,12 @@ def handle_mention(event, say, client):
 
     if tool == "run_rss_by_request":
         channel_id = event.get("channel") or ""
+        if channel_id and not event.get("bot_id") and event.get("subtype") != "bot_message":
+            expire_active_picker(
+                channel_id=channel_id,
+                client=client,
+                reason="새 채팅이 입력되어 이전 RSS 수동 선택 창은 비활성화되었습니다.",
+            )
         storage_mode = chosen.get("storage_mode") if isinstance(chosen, dict) else None
 
         def _run_slack_rss() -> None:
@@ -113,9 +131,15 @@ def handle_mention(event, say, client):
                 res = collect_rss_for_slack_tool(
                     request_text=user_text,
                     channel=channel_id,
-                    thread_ts=None,  # 스레드(답글)가 아닌 채널 메인에 메시지 2개 표시
+                    thread_ts=None,
                     storage_mode=storage_mode,
                 )
+                if res.get("status") == "skipped":
+                    open_rss_picker(
+                        channel_id=channel_id,
+                        client=client,
+                        storage_mode=storage_mode,
+                    )
                 if res.get("status") == "mode_updated":
                     planned = res.get("planned") or {}
                     say(
@@ -145,6 +169,26 @@ def handle_mention(event, say, client):
             say(text=f"⚠️ 주기 수집 예약 실패: {e}")
         return
 
+    # 1) 사용자가 직접 언론사/카테고리를 고르려는 커스텀 RSS 요청 -> MCP 툴로 피커 실행
+    if tool in ("open_rss_picker_for_slack_tool", "custom_rss_picker"):
+        channel_id = event.get("channel") or ""
+        limit = chosen.get("limit") if isinstance(chosen, dict) else None
+        storage_mode = chosen.get("storage_mode") if isinstance(chosen, dict) else None
+
+        res = open_rss_picker_for_slack_tool(
+            channel=channel_id,
+            limit=limit,
+            storage_mode=storage_mode,
+            client=client,
+        )
+        if res.get("status") != "ok":
+            say(text=f"⚠️ 선택 창을 열지 못했습니다: {res.get('message', '알 수 없는 오류')}")
+        return
+    # 2) 도구가 비어 있을 때(알 수 없는 요청) -> 커스텀 피커와 별도로 처리
+    if tool == "none":
+        say(text="그런 기능은 없어요.")
+        return
+    
     if tool in ("get_recent_news_for_quiz", "create_quiz_with_template"):
         handle_quiz_generate(
             event=event,
@@ -170,7 +214,7 @@ def handle_mention(event, say, client):
             mcp_tools=mcp_tools,
         )
         return
-
+    
     handle_storage_action(
         tool=tool,
         user_text=user_text,
@@ -198,6 +242,19 @@ def handle_essay_modal_open_action(ack, body, client):
     ack()
     handle_quiz_essay_modal_open(body=body, client=client)
 
+@app.action("rss_picker_limit_edit")
+def handle_rss_picker_limit_edit_action(ack, body, client):
+    ack()
+    open_rss_picker_limit_modal(body=body, client=client)
+
+
+@app.view(LIMIT_MODAL_CALLBACK_ID)
+def handle_rss_picker_limit_modal_view(ack, body, client):
+    result = handle_rss_picker_limit_modal_submit(body=body, client=client)
+    if result:
+        ack(**result)
+    else:
+        ack()
 
 @app.view("quiz_essay_modal_submit")
 def handle_essay_modal_submit_view(ack, body, client):
@@ -206,9 +263,17 @@ def handle_essay_modal_submit_view(ack, body, client):
 
 
 @app.event("message")
-def handle_message_events(event, say):
+def handle_message_events(event, say, client):
     if event.get("subtype") == "bot_message" or event.get("bot_id"):
         return
+
+    channel_id = event.get("channel") or ""
+    if channel_id:
+        expire_active_picker(
+            channel_id=channel_id,
+            client=client,
+            reason="새 채팅이 입력되어 이전 RSS 수동 선택 창은 비활성화되었습니다.",
+        )
 
     thread_ts = event.get("thread_ts")
     cleaned_text = _clean_mention_text(event.get("text") or "")
@@ -232,6 +297,26 @@ def handle_message_events(event, say):
     attached_files = event.get("files") or []
     if attached_files:
         process_slack_files(attached_files, say)
+
+
+@app.action(re.compile(r"^rss_picker_"))
+def handle_rss_picker_actions(ack, body, client):
+    ack()
+    action_id = ((body.get("actions") or [{}])[0]).get("action_id") or ""
+
+    def _on_submit(ch: str, mode: str, selected: list[str], lim, st_mode) -> None:
+        threading.Thread(
+            target=collect_selected_rss_for_slack,
+            args=(ch, mode, selected, lim, st_mode),
+            daemon=True,
+        ).start()
+
+    handle_rss_picker_action(
+        action_id=action_id,
+        body=body,
+        client=client,
+        on_submit_collect=_on_submit,
+    )
 
 
 if __name__ == "__main__":

@@ -445,9 +445,56 @@ def _build_candidate_input_specs(
     return specs
 
 
+from slack.news_mcp.slack_news_mcp_tools import SLACK_NEWS_MCP_REGISTRY
+
+CUSTOM_RSS_PICKER_TOOL = "open_rss_picker_for_slack_tool"
+ALL_TOOLS_REGISTRY: List[Dict[str, Any]] = [
+    *MCP_TOOL_REGISTRY,
+    *SLACK_NEWS_MCP_REGISTRY,
+]
+VALID_TOOLS = {item["tool"] for item in ALL_TOOLS_REGISTRY} | {"none"}
+
+
+def _is_manual_rss_picker_request(user_text: str) -> bool:
+    t = (user_text or "").strip().lower()
+    if not t:
+        return False
+    direct_hints = (
+        "직접 할게",
+        "직접 골라",
+        "직접 고를",
+        "직접 선택",
+        "수동 선택",
+        "내가 고를",
+        "내가 선택",
+        "골라서 수집",
+        "골라서 가져",
+    )
+    return any(h in t for h in direct_hints)
+
+
 def choose_mcp_tool(user_text: str) -> Dict[str, Any]:
+    if _is_manual_rss_picker_request(user_text):
+        return {"tool": CUSTOM_RSS_PICKER_TOOL}
+
     top_tools = retrieve_top_tools(user_text, top_k=3, min_score=1.5)
-    if not top_tools:
+    slack_extra = [
+        item
+        for item in SLACK_NEWS_MCP_REGISTRY
+        if any(
+            tag.lower() in (user_text or "").lower()
+            for tag in (item.get("intent_tags") or []) + (item.get("tags") or [])
+        )
+    ]
+    merged_candidates: List[Dict[str, Any]] = []
+    seen_tools: set[str] = set()
+    for item in list(top_tools) + slack_extra:
+        name = str(item.get("tool") or "").strip()
+        if name and name not in seen_tools:
+            seen_tools.add(name)
+            merged_candidates.append(item)
+
+    if not merged_candidates:
         print(
             f"[DEBUG] text={user_text!r} -> no matching tools (score below"
             " threshold)",
@@ -455,8 +502,8 @@ def choose_mcp_tool(user_text: str) -> Dict[str, Any]:
         )
         return {"tool": "none"}
 
-    candidate_names = [str(c.get("tool") or "") for c in top_tools]
-    candidate_inputs = _build_candidate_input_specs(top_tools)
+    candidate_names = [str(c.get("tool") or "") for c in merged_candidates]
+    candidate_inputs = _build_candidate_input_specs(merged_candidates)
     system_prompt = (
         "당신은 사용자 요청의 최종 목적(서술어)을 파악해 후보 도구 중 가장"
         " 알맞은 JSON 1개를 출력하는 라우터입니다.\n"
@@ -465,9 +512,11 @@ def choose_mcp_tool(user_text: str) -> Dict[str, Any]:
         " create_quiz_with_template를 선택하세요.\n"
         "2. 저장 방식/모드를 바꾸는 요청 -> set_storage_backend, DB 파일"
         " 다운로드/업로드 요청 -> export_sqlite_file\n"
-        "3. 마크다운, 코드블록, 부가 설명 없이 오직 순수 JSON 객체 1개만"
+        f"3. 언론사나 카테고리를 직접 고르려는 요청이면 {CUSTOM_RSS_PICKER_TOOL}을"
+        " 선택하세요.\n"
+        "4. 마크다운, 코드블록, 부가 설명 없이 오직 순수 JSON 객체 1개만"
         " 출력하세요.\n"
-        '4. 후보 중 맞는 도구가 없으면 {"tool": "none"}을 출력하세요.\n\n'
+        '5. 후보 중 맞는 도구가 없으면 {"tool": "none"}을 출력하세요.\n\n'
         f"후보 도구 목록:\n{json.dumps(candidate_inputs, ensure_ascii=False)}"
     )
 
@@ -506,7 +555,6 @@ def choose_mcp_tool(user_text: str) -> Dict[str, Any]:
         return {"tool": "create_quiz_with_template"}
 
     return {"tool": "none"}
-
 
 def resolve_backend_value_with_llm(
     raw_val: Any,
