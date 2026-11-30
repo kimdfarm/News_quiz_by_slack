@@ -1,0 +1,184 @@
+from typing import Any, Dict, Optional
+
+from NEWS.core.storage_backend import _resolve_sqlite_path, fetch_recent_news
+from NEWS.crawler.plan_sources_from_request import plan_sources_from_request
+from NEWS.crawler.rss_base_crawler import crawl_multiple_rss_sources
+from NEWS.crawler.server_reader import load_issues_with_perspectives
+from slack.news_mcp.progress_reporter import (
+    SlackTwoMessageProgressReporter,
+    make_slack_progress_callback,
+)
+
+try:
+    from mcp.server.fastmcp import FastMCP as _MCPServerClass
+except ModuleNotFoundError:
+    from mcp.server.mcpserver import MCPServer as _MCPServerClass
+
+
+mcp = _MCPServerClass("slack-news-mcp")
+
+
+@mcp.tool()
+def collect_rss_for_slack_tool(
+    request_text: str,
+    channel: str,
+    bot_token: Optional[str] = None,
+    thread_ts: Optional[str] = None,
+    storage_mode: Optional[str] = None,
+    sqlite_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Slack 요청에 맞춰 RSS 크롤링을 실행하면서
+    진행 중 메시지 1개(chat.update) + 완료 메시지 1개(총 2개)로 안내합니다.
+    """
+    planned = plan_sources_from_request(
+        request_text=request_text,
+        storage_mode=storage_mode,
+        sqlite_path=sqlite_path,
+    )
+    effective_mode = planned.get("storage_mode") or "postgres"
+    configs = planned.get("configs") or []
+
+    if planned.get("mode_updated"):
+        return {
+            "status": "mode_updated",
+            "message_count_sent": 0,
+            "planned": planned,
+            "processed_total": 0,
+            "articles": [],
+        }
+
+    reporter = SlackTwoMessageProgressReporter(
+        channel=channel,
+        bot_token=bot_token,
+        thread_ts=thread_ts,
+    )
+    reporter.start(total_sources=len(configs), storage_mode=effective_mode)
+
+    if not configs:
+        result = {
+            "status": "skipped",
+            "planned": planned,
+            "processed_total": 0,
+            "skipped_total": 0,
+            "backup_total": 0,
+            "sources": [],
+            "articles": [],
+            "message": planned.get("message")
+            or "수집할 RSS 소스를 찾지 못했습니다.",
+        }
+        reporter.finish(result)
+        result["message_count_sent"] = 2
+        return result
+
+    state_holder: Dict[str, int] = {
+        "step": 0,
+        "total": len(configs),
+        "saved_so_far": 0,
+    }
+    cb = make_slack_progress_callback(reporter=reporter, state_holder=state_holder)
+
+    grand_total = 0
+    total_skipped = 0
+    total_backup = 0
+    per_source = []
+    all_articles = []
+
+    for idx, cfg in enumerate(configs, start=1):
+        source_name = cfg["source_name"]
+        category = cfg.get("category", "종합")
+        cb(f"{source_name}/{category} 수집 중 ({idx}/{len(configs)})")
+
+        single_res = crawl_multiple_rss_sources(
+            sources_config=[cfg],
+            limit=cfg.get("limit", planned.get("default_limit")),
+            storage_mode=cfg.get("storage_mode") or effective_mode,
+            sqlite_path=cfg.get("sqlite_path") or sqlite_path or _resolve_sqlite_path(None),
+        )
+        saved_now = int(single_res.get("saved_total") or 0)
+        grand_total += saved_now
+        total_skipped += int(single_res.get("skipped_total") or 0)
+        total_backup += int(single_res.get("backup_total") or 0)
+        state_holder["saved_so_far"] = grand_total
+
+        per_source.extend(single_res.get("sources") or [])
+        all_articles.extend(single_res.get("articles") or [])
+
+        reporter.on_progress_event(
+            f"step={idx}|total={len(configs)}|source={source_name}|category={category}|saved_so_far={grand_total}"
+        )
+
+    final_result: Dict[str, Any] = {
+        "status": "ok",
+        "message_count_sent": 2,
+        "planned": planned,
+        "processed_total": grand_total,
+        "skipped_total": total_skipped,
+        "backup_total": total_backup,
+        "sources": per_source,
+        "articles": all_articles,
+    }
+    reporter.finish(final_result)
+    return final_result
+
+
+@mcp.tool()
+def fetch_stored_news_for_rewrite_tool(
+    category: Optional[str] = None,
+    keyword: Optional[str] = None,
+    source: Optional[str] = None,
+    days: Optional[int] = None,
+    limit: Optional[int] = None,
+    include_raw_content: bool = True,
+    storage_backend: Optional[str] = None,
+    sqlite_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    저장된 기존 뉴스 기사를 조회해 Slack 쪽 재작성/가공 단계에서 쓸 수 있게 반환합니다.
+    """
+    return fetch_recent_news(
+        category=category,
+        limit=limit,
+        days=days,
+        keyword=keyword,
+        source=source,
+        include_raw_content=include_raw_content,
+        include_uncompleted=True,
+        storage_backend=storage_backend,
+        sqlite_path=sqlite_path or _resolve_sqlite_path(None),
+    )
+
+
+@mcp.tool()
+def fetch_issues_for_rewrite_tool(
+    category: Optional[str] = None,
+    keyword: Optional[str] = None,
+    source: Optional[str] = None,
+    days: Optional[int] = None,
+    limit: Optional[int] = None,
+    include_raw_content: bool = True,
+    storage_backend: Optional[str] = None,
+    sqlite_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    이슈 및 기자별 관점 데이터를 조회해 Slack 쪽 재작성/가공 단계에 전달합니다.
+    """
+    issues = load_issues_with_perspectives(
+        limit=limit,
+        db_path=_resolve_sqlite_path(sqlite_path),
+        storage_backend=storage_backend,
+        category=category,
+        keyword=keyword,
+        source=source,
+        days=days,
+        include_raw_content=include_raw_content,
+    )
+    return {
+        "status": "ok",
+        "count": len(issues),
+        "issues": issues,
+    }
+
+
+if __name__ == "__main__":
+    mcp.run()
