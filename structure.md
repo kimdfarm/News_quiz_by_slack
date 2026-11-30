@@ -3,15 +3,17 @@
 ```text
 News_quiz_by_slack/
 ├── slack/
-│   ├── slack_llm_bot.py           # Slack Bolt 앱 진입점 (@app.event, @app.action, @app.view 라우팅 및 !stop 처리)
-│   ├── llm_router.py              # 경량 Tool RAG 및 로컬/클라우드 LLM 기반 1차 도구 라우팅·인자 추출
+│   ├── slack_llm_bot.py           # Slack Bolt 앱 진입점 (@app.event, @app.action, @app.view 라우팅 및 !stop 처리; SocketModeHandler 시작 전 피커/모달 핸들러 등록)
+│   ├── llm_router.py              # 경량 Tool RAG 및 로컬/클라우드 LLM 기반 1차 도구 라우팅·인자 추출 (수동 RSS 선택 감지 및 SLACK_NEWS_MCP_REGISTRY 병합)
 │   ├── quiz_handler.py            # 퀴즈 출제, 스레드/UI 채점, 반박 논증, PROJECT DB 세부 의도 라우팅 및 문항 JSON 추출/재로딩
 │   ├── storage_file_ops.py        # Slack 파일 첨부(.json/.sqlite) 검증·병합 및 저장소 백엔드 관리 핸들러
 │   ├── schedule_worker.py         # 단발/주기적 뉴스 RSS 수집 스케줄링 워커 (Drift 보정 및 동시성 락 제어)
 │   └── news_mcp/
 │       ├── __init__.py
 │       ├── progress_reporter.py     # Slack 2-메시지(진행 중 chat.update + 완료 chat.postMessage) 리포터
-│       └── slack_news_mcp_server.py # Slack 수집 진행 + 재작성용 기존 뉴스/이슈 조회 MCP 진입점
+│       ├── rss_picker_ui.py         # Slack 인터랙티브 RSS 수동 선택 UI (언론사/카테고리 모드 전환, 페이지네이션, (-)/(M)/(+)·최대(None)·숫자 직접입력 모달, 새 채팅 만료)
+│       ├── slack_news_mcp_server.py # Slack 수집 진행 + 재작성용 기존 뉴스/이슈 조회 MCP 진입점
+│       └── slack_news_mcp_tools.py  # Slack 전용 뉴스 MCP 도구
 │
 ├── QUIZ/
 │   ├── quiz_workflow.py           # LangGraph StateGraph 기반 퀴즈 생성 워크플로우(키워드/RAG 탐색 → 문항 생성 → 품질 검증·재시도) 및 DBMS 저장

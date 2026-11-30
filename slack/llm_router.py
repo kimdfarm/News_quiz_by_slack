@@ -1,8 +1,10 @@
 import asyncio
 import json
+import math
 import os
 import re
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,11 +15,23 @@ from langchain_groq import ChatGroq
 from langchain_ollama import ChatOllama
 import requests
 
-from NEWS.router.tool_rag_router import MCP_TOOL_REGISTRY, retrieve_top_tools
+from NEWS.router.tool_rag_router import MCP_TOOL_REGISTRY
+from slack.news_mcp.slack_news_mcp_tools import SLACK_NEWS_MCP_REGISTRY
 
-VALID_TOOLS = {item["tool"] for item in MCP_TOOL_REGISTRY} | {"none"}
+ALL_TOOLS_REGISTRY: List[Dict[str, Any]] = [
+    *MCP_TOOL_REGISTRY,
+    *SLACK_NEWS_MCP_REGISTRY,
+]
+VALID_TOOLS = {item["tool"] for item in ALL_TOOLS_REGISTRY} | {"none"}
+
 _LAST_USED_MODEL: Optional[str] = None
 _GROQ_COOLDOWN_UNTIL: float = 0.0
+
+_TOOL_EMBED_LOCK = threading.Lock()
+_TOOL_EMBED_CACHE: Dict[str, Any] = {
+    "backend": None,
+    "vectors": [],  # List[Tuple[Dict[str, Any], List[float]]]
+}
 
 
 def get_last_used_model() -> Optional[str]:
@@ -99,7 +113,13 @@ def _default_prefer_local() -> bool:
 
 def _is_excluded_model(model_name: str) -> bool:
     low = (model_name or "").strip().lower()
-    return not low or low.startswith("qwen") or "/qwen" in low
+    return (
+        not low
+        or low.startswith("qwen")
+        or "/qwen" in low
+        or low.startswith("deepseek")
+        or "/deepseek" in low
+    )
 
 
 def _is_excluded_groq_model(model_name: str) -> bool:
@@ -197,6 +217,246 @@ def _is_ollama_model_available(
     except Exception:
         return False
 
+
+# ---------------------------------------------------------------------------
+# CPU 임베딩 기반 Top-K 도구 검색기
+# ---------------------------------------------------------------------------
+
+def _build_tool_embed_text(tool_spec: Dict[str, Any]) -> str:
+    name = str(tool_spec.get("tool") or "").strip()
+    desc = str(tool_spec.get("description") or "").strip()
+    examples = [
+        str(e).strip() for e in (tool_spec.get("examples") or []) if str(e).strip()
+    ]
+    tags = [
+        str(t).strip()
+        for t in (tool_spec.get("intent_tags") or []) + (tool_spec.get("tags") or [])
+        if str(t).strip()
+    ]
+    schema = tool_spec.get("schema") or {}
+    schema_parts = (
+        [f"{k}: {v}" for k, v in schema.items()] if isinstance(schema, dict) else []
+    )
+
+    lines = [
+        f"도구명: {name}",
+        f"설명: {desc}",
+    ]
+    if tags:
+        lines.append(f"키워드/의도: {', '.join(dict.fromkeys(tags))}")
+    if examples:
+        lines.append("사용 예시:\n- " + "\n- ".join(examples))
+    if schema_parts:
+        lines.append("입력 인자: " + ", ".join(schema_parts))
+    return "\n".join(lines)
+
+
+def _l2_normalize(vec: List[float]) -> List[float]:
+    norm = math.sqrt(sum(x * x for x in vec))
+    if norm <= 1e-12:
+        return vec
+    return [x / norm for x in vec]
+
+
+def _cosine_sim(a: List[float], b: List[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    return sum(x * y for x, y in zip(a, b))
+
+
+_ST_MODEL_INSTANCE: Any = None
+_ST_MODEL_TRIED: bool = False
+_ST_MODEL_NAME: str = ""
+
+
+def _embed_via_cpu_sentence_transformers(
+    texts: List[str],
+) -> Optional[Tuple[str, List[List[float]]]]:
+    global _ST_MODEL_INSTANCE, _ST_MODEL_TRIED, _ST_MODEL_NAME
+    if _ST_MODEL_INSTANCE is None and not _ST_MODEL_TRIED:
+        _ST_MODEL_TRIED = True
+        model_id = (
+            os.getenv("TOOL_EMBED_MODEL")
+            or "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+        ).strip()
+        if _is_excluded_model(model_id):
+            return None
+        try:
+            from sentence_transformers import SentenceTransformer  # type: ignore
+
+            _ST_MODEL_INSTANCE = SentenceTransformer(model_id, device="cpu")
+            _ST_MODEL_NAME = model_id
+        except Exception as e:
+            print(
+                f"[i] CPU SentenceTransformer({model_id}) 로드 실패 -> 폴백 전환: {e}",
+                file=sys.stderr,
+            )
+            _ST_MODEL_INSTANCE = None
+
+    if _ST_MODEL_INSTANCE is None:
+        return None
+    try:
+        vecs = _ST_MODEL_INSTANCE.encode(
+            texts,
+            batch_size=16,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )
+        return (
+            f"cpu-st:{_ST_MODEL_NAME}",
+            [[float(v) for v in row] for row in vecs],
+        )
+    except Exception as e:
+        print(
+            f"[!] CPU SentenceTransformer 인코딩 실패 -> 폴백 전환: {e}",
+            file=sys.stderr,
+        )
+        return None
+
+
+def _resolve_ollama_embed_model(base_url: str) -> Optional[str]:
+    if not is_ollama_enabled():
+        return None
+    env_model = (os.getenv("OLLAMA_EMBED_MODEL") or "").strip()
+    candidates = [
+        env_model,
+        "nomic-embed-text",
+        "mxbai-embed-large",
+        "snowflake-arctic-embed",
+    ]
+    for m in candidates:
+        if m and not _is_excluded_model(m) and _is_ollama_model_available(m, base_url):
+            return m
+    return None
+
+
+def _embed_via_ollama(
+    texts: List[str], model_name: str, base_url: str
+) -> Optional[List[List[float]]]:
+    url_embed = f"{base_url.rstrip('/')}/api/embed"
+    try:
+        resp = requests.post(
+            url_embed,
+            json={"model": model_name, "input": texts},
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            data = resp.json() if resp.content else {}
+            embs = data.get("embeddings")
+            if isinstance(embs, list) and len(embs) == len(texts):
+                return [_l2_normalize([float(v) for v in vec]) for vec in embs]
+    except Exception:
+        pass
+
+    url_legacy = f"{base_url.rstrip('/')}/api/embeddings"
+    out: List[List[float]] = []
+    try:
+        for t in texts:
+            resp = requests.post(
+                url_legacy,
+                json={"model": model_name, "prompt": t},
+                timeout=10,
+            )
+            if resp.status_code != 200:
+                return None
+            vec = (resp.json() or {}).get("embedding")
+            if not isinstance(vec, list) or not vec:
+                return None
+            out.append(_l2_normalize([float(v) for v in vec]))
+        return out
+    except Exception:
+        return None
+
+
+def _hash_ngram_embed(text: str, dim: int = 512) -> List[float]:
+    clean = re.sub(r"\s+", " ", (text or "").strip().lower())
+    vec = [0.0] * dim
+    if not clean:
+        return vec
+    tokens = re.findall(r"[가-힣a-z0-9_]+", clean)
+    grams: List[str] = []
+    for tok in tokens:
+        grams.append(f"w:{tok}")
+        for n in (2, 3):
+            if len(tok) >= n:
+                for i in range(len(tok) - n + 1):
+                    grams.append(f"c{n}:{tok[i:i+n]}")
+    for g in grams:
+        idx = hash(g) % dim
+        vec[idx] += 1.0
+    return _l2_normalize(vec)
+
+
+def _embed_texts(texts: List[str]) -> Tuple[str, List[List[float]]]:
+    st_res = _embed_via_cpu_sentence_transformers(texts)
+    if st_res is not None:
+        backend, vecs = st_res
+        if vecs and len(vecs) == len(texts):
+            return backend, vecs
+
+    base_url = (os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434").strip()
+    ollama_embed_model = _resolve_ollama_embed_model(base_url)
+    if ollama_embed_model:
+        vecs = _embed_via_ollama(texts, ollama_embed_model, base_url)
+        if vecs and len(vecs) == len(texts):
+            return f"ollama:{ollama_embed_model}", vecs
+
+    return "hash-ngram", [_hash_ngram_embed(t) for t in texts]
+
+
+def _get_indexed_tool_vectors() -> Tuple[str, List[Tuple[Dict[str, Any], List[float]]]]:
+    with _TOOL_EMBED_LOCK:
+        if _TOOL_EMBED_CACHE["vectors"]:
+            return _TOOL_EMBED_CACHE["backend"], _TOOL_EMBED_CACHE["vectors"]
+
+        valid_specs = [
+            item for item in ALL_TOOLS_REGISTRY if str(item.get("tool") or "").strip()
+        ]
+        docs = [_build_tool_embed_text(item) for item in valid_specs]
+        backend, vectors = _embed_texts(docs)
+        paired = list(zip(valid_specs, vectors))
+        _TOOL_EMBED_CACHE["backend"] = backend
+        _TOOL_EMBED_CACHE["vectors"] = paired
+        return backend, paired
+
+
+def retrieve_top_tools_by_embedding(
+    user_text: str,
+    top_k: int = 4,
+    min_sim: float = 0.12,
+) -> Tuple[str, List[Tuple[Dict[str, Any], float]]]:
+    query = (user_text or "").strip()
+    if not query:
+        return "none", []
+
+    backend, indexed = _get_indexed_tool_vectors()
+    if not indexed:
+        return backend, []
+
+    if backend.startswith("cpu-st:"):
+        st_res = _embed_via_cpu_sentence_transformers([query])
+        q_vec = st_res[1][0] if st_res and st_res[1] else _hash_ngram_embed(query)
+    elif backend.startswith("ollama:"):
+        model_name = backend.split(":", 1)[1]
+        base_url = (os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434").strip()
+        q_vecs = _embed_via_ollama([query], model_name, base_url)
+        q_vec = q_vecs[0] if q_vecs else _hash_ngram_embed(query)
+    else:
+        q_vec = _hash_ngram_embed(query)
+
+    scored: List[Tuple[Dict[str, Any], float]] = []
+    for spec, vec in indexed:
+        sim = _cosine_sim(q_vec, vec)
+        if sim >= min_sim:
+            scored.append((spec, sim))
+
+    scored.sort(key=lambda pair: pair[1], reverse=True)
+    return backend, scored[: max(1, top_k)]
+
+
+# ---------------------------------------------------------------------------
+# LLM 호출 및 라우팅
+# ---------------------------------------------------------------------------
 
 def invoke_llm_with_meta(
     messages: List[BaseMessage],
@@ -432,92 +692,52 @@ def get_router_llm(
 
 
 def _build_candidate_input_specs(
-    top_tools: List[Dict[str, Any]],
+    scored_tools: List[Tuple[Dict[str, Any], float]],
 ) -> List[Dict[str, Any]]:
     specs: List[Dict[str, Any]] = []
-    for t in top_tools:
+    for t, score in scored_tools:
         specs.append({
             "tool": t.get("tool"),
+            "similarity": round(score, 4),
             "description": t.get("description", ""),
-            "examples": (t.get("examples") or [])[:2],
+            "examples": (t.get("examples") or [])[:3],
             "inputs": t.get("schema") or {},
         })
     return specs
 
 
-from slack.news_mcp.slack_news_mcp_tools import SLACK_NEWS_MCP_REGISTRY
-
-CUSTOM_RSS_PICKER_TOOL = "open_rss_picker_for_slack_tool"
-ALL_TOOLS_REGISTRY: List[Dict[str, Any]] = [
-    *MCP_TOOL_REGISTRY,
-    *SLACK_NEWS_MCP_REGISTRY,
-]
-VALID_TOOLS = {item["tool"] for item in ALL_TOOLS_REGISTRY} | {"none"}
-
-
-def _is_manual_rss_picker_request(user_text: str) -> bool:
-    t = (user_text or "").strip().lower()
-    if not t:
-        return False
-    direct_hints = (
-        "직접 할게",
-        "직접 골라",
-        "직접 고를",
-        "직접 선택",
-        "수동 선택",
-        "내가 고를",
-        "내가 선택",
-        "골라서 수집",
-        "골라서 가져",
+def choose_mcp_tool(user_text: str, top_k: int = 4) -> Dict[str, Any]:
+    embed_backend, top_scored = retrieve_top_tools_by_embedding(
+        user_text=user_text,
+        top_k=top_k,
+        min_sim=0.12,
     )
-    return any(h in t for h in direct_hints)
 
-
-def choose_mcp_tool(user_text: str) -> Dict[str, Any]:
-    if _is_manual_rss_picker_request(user_text):
-        return {"tool": CUSTOM_RSS_PICKER_TOOL}
-
-    top_tools = retrieve_top_tools(user_text, top_k=3, min_score=1.5)
-    slack_extra = [
-        item
-        for item in SLACK_NEWS_MCP_REGISTRY
-        if any(
-            tag.lower() in (user_text or "").lower()
-            for tag in (item.get("intent_tags") or []) + (item.get("tags") or [])
-        )
-    ]
-    merged_candidates: List[Dict[str, Any]] = []
-    seen_tools: set[str] = set()
-    for item in list(top_tools) + slack_extra:
-        name = str(item.get("tool") or "").strip()
-        if name and name not in seen_tools:
-            seen_tools.add(name)
-            merged_candidates.append(item)
-
-    if not merged_candidates:
+    if not top_scored:
         print(
-            f"[DEBUG] text={user_text!r} -> no matching tools (score below"
-            " threshold)",
+            f"[DEBUG] text={user_text!r} embed={embed_backend} -> no matching tools",
             file=sys.stderr,
         )
         return {"tool": "none"}
 
-    candidate_names = [str(c.get("tool") or "") for c in merged_candidates]
-    candidate_inputs = _build_candidate_input_specs(merged_candidates)
+    candidate_names = [
+        f"{spec.get('tool')}({sim:.3f})" for spec, sim in top_scored
+    ]
+    candidate_inputs = _build_candidate_input_specs(top_scored)
+
     system_prompt = (
-        "당신은 사용자 요청의 최종 목적(서술어)을 파악해 후보 도구 중 가장"
-        " 알맞은 JSON 1개를 출력하는 라우터입니다.\n"
+        "당신은 사용자 요청의 최종 의도를 파악해 후보 도구 목록 중 가장 알맞은"
+        " 도구 1개와 입력 인자를 JSON으로 출력하는 라우터입니다.\n"
         "판단 규칙:\n"
-        "1. 퀴즈/문제를 생성·출제·만들어 달라는 요청이면"
-        " create_quiz_with_template를 선택하세요.\n"
-        "2. 저장 방식/모드를 바꾸는 요청 -> set_storage_backend, DB 파일"
-        " 다운로드/업로드 요청 -> export_sqlite_file\n"
-        f"3. 언론사나 카테고리를 직접 고르려는 요청이면 {CUSTOM_RSS_PICKER_TOOL}을"
-        " 선택하세요.\n"
+        "1. 각 후보 도구의 description, examples, inputs 스키마를 비교해 사용자"
+        " 의도와 가장 잘 일치하는 도구를 선택하세요.\n"
+        "2. 사용자가 명시한 조건(키워드, 건수, 저장소 모드 등)만 inputs 스키마에"
+        " 맞춰 추출하고, 언급되지 않은 선택 인자는 생략하거나 null로 두세요.\n"
+        "3. 후보 도구 중 사용자 요청과 맞는 기능이 전혀 없거나 단순 잡담/인사이면"
+        ' {"tool": "none"}을 출력하세요.\n'
         "4. 마크다운, 코드블록, 부가 설명 없이 오직 순수 JSON 객체 1개만"
-        " 출력하세요.\n"
-        '5. 후보 중 맞는 도구가 없으면 {"tool": "none"}을 출력하세요.\n\n'
-        f"후보 도구 목록:\n{json.dumps(candidate_inputs, ensure_ascii=False)}"
+        " 출력하세요.\n\n"
+        f"임베딩 검색 상위 후보 도구 목록:\n{json.dumps(candidate_inputs, ensure_ascii=False)}"
     )
 
     for attempt in range(2):
@@ -541,20 +761,15 @@ def choose_mcp_tool(user_text: str) -> Dict[str, Any]:
         )
         parsed = extract_json(raw or "")
         print(
-            f"[DEBUG] text={user_text!r} candidates={candidate_names}"
-            f" attempt={attempt+1} -> parsed={parsed}",
+            f"[DEBUG] text={user_text!r} embed={embed_backend}"
+            f" candidates={candidate_names} attempt={attempt+1} -> parsed={parsed}",
             file=sys.stderr,
         )
         if parsed and parsed.get("tool") in VALID_TOOLS:
             return parsed
 
-    if "create_quiz_with_template" in candidate_names and any(
-        k in (user_text or "")
-        for k in ("문제", "퀴즈", "객관식", "서술형", "출제", "지선다")
-    ):
-        return {"tool": "create_quiz_with_template"}
-
     return {"tool": "none"}
+
 
 def resolve_backend_value_with_llm(
     raw_val: Any,
