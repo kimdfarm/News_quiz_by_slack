@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import random
 import re
 import threading
 import time
@@ -129,7 +130,7 @@ def _llm_for_quiz_graph(prompt: str, max_tokens: int) -> Optional[str]:
     ).strip().lower() == "ollama"
     return invoke_llm_with_fallback(
         messages=[HumanMessage(content=prompt)],
-        temperature=0.3,
+        temperature=0.45,
         max_tokens=max(3200, int(max_tokens or 3200)),
         prefer_local=prefer_local,
     )
@@ -276,6 +277,26 @@ def _filter_unused_articles(
     return filtered
 
 
+def _select_varied_articles(
+    candidates: List[Dict[str, Any]],
+    limit: int,
+) -> List[Dict[str, Any]]:
+    """상위 후보 풀에서 매번 다른 조합의 기사가 선택되도록 무작위성을 부여합니다."""
+    if not candidates:
+        return []
+    norm_list = [_normalize_article_url(a) for a in candidates if isinstance(a, dict)]
+    if len(norm_list) <= limit:
+        shuffled = list(norm_list)
+        random.shuffle(shuffled)
+        return shuffled
+
+    # 상위권 후보 풀을 넓게 잡은 뒤 무작위로 섞어 매번 고정 TOP4만 반복되지 않게 합니다.
+    pool_size = min(len(norm_list), max(limit * 3, 12))
+    broad_pool = list(norm_list[:pool_size])
+    random.shuffle(broad_pool)
+    return broad_pool[:limit]
+
+
 def _generate_passage_fitting_title_with_llm(
     rec: Dict[str, Any],
     fallback_topic: str,
@@ -305,7 +326,7 @@ def _generate_passage_fitting_title_with_llm(
     )
     raw = invoke_llm_with_fallback(
         messages=[HumanMessage(content=prompt)],
-        temperature=0.3,
+        temperature=0.4,
         max_tokens=3200,
         prefer_local=True,
     )
@@ -326,11 +347,11 @@ def fetch_articles_for_quiz(
     storage_mode_state.json에 따라:
     - Neon(PostgreSQL): pgvector + pgvectorscale + FTS
     - SQLite/로컬: 원본 뉴스는 news_store.sqlite에서 읽고, 벡터 인덱스는 FAISS(cookie/faiss_quiz_rag)에 저장·검색
-    - 반환되는 모든 기사 객체에 'url' 필드가 유지되도록 정규화합니다.
+    - 후보 풀에서 무작위성을 반영해 매번 비슷한 상위 기사만 반복되지 않도록 반환합니다.
     """
     mode = read_storage_mode()
     used_urls = collect_used_urls_from_project(_PROJECT_DIR)
-    top_k = max(limit * 4, 15)
+    top_k = max(limit * 6, 24)
     query_str = user_text or (keyword or "")
 
     if mode in ("postgres", "postgresql", "neon") and os.getenv("DATABASE_URL"):
@@ -368,8 +389,8 @@ def fetch_articles_for_quiz(
                     if hits:
                         norm_hits = [_normalize_article_url(h) for h in hits]
                         unused_hits = _filter_unused_articles(norm_hits, used_urls)
-                        chosen_hits = unused_hits if unused_hits else norm_hits
-                        return chosen_hits[:limit]
+                        chosen_pool = unused_hits if unused_hits else norm_hits
+                        return _select_varied_articles(chosen_pool, limit)
             finally:
                 cur.close()
                 conn.close()
@@ -462,8 +483,8 @@ def fetch_articles_for_quiz(
 
     candidates = enriched_hits or recent_articles
     unused_candidates = _filter_unused_articles(candidates, used_urls)
-    final_articles = unused_candidates if unused_candidates else candidates
-    return [_normalize_article_url(a) for a in final_articles[:limit]]
+    final_pool = unused_candidates if unused_candidates else candidates
+    return _select_varied_articles(final_pool, limit)
 
 
 def _extract_choice_numbers(user_answer: str, max_choices: int) -> List[int]:

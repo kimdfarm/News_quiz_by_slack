@@ -47,6 +47,7 @@ _KOREAN_ONLY_RULE = (
     "언어 규칙: 모든 출력(제목, 지문, 문항 stem, 선택지 choices, 정답,"
     " 해설, 채점 기준)은 반드시 자연스러운 한국어로만 작성하세요. 영어"
     " 문장이나 영문 선지로 출력하지 마세요(고유명사·약어만 예외)."
+    " 모든 문장과 선택지는 중간에 끊기지 않고 문법적으로 완결되게 작성하세요."
 )
 
 
@@ -100,7 +101,7 @@ def _build_natural_passage_fallback(
             parts.append(clean_body)
     joined = " ".join(parts).strip()
     if joined:
-        return joined[:1800]
+        return joined[:2200]
     return f"{topic or '해당 주제'}와 관련된 최근 동향과 주요 쟁점을 종합적으로 살펴볼 필요가 있다."
 
 
@@ -114,11 +115,10 @@ def _build_truth_mask(num_choices: int, answer_indices: List[int]) -> List[bool]
     return [(idx in ans_set) for idx in range(1, num_choices + 1)]
 
 
-def _has_invalid_or_placeholder_choices(
-    choices: Any,
-    expected_n: int,
-) -> bool:
-    if not isinstance(choices, list) or len(choices) != expected_n:
+def _has_truncated_or_invalid_choice_text(text: str) -> bool:
+    """선택지가 중간에 뚝 잘렸는지(조사·접속어·불완전 어미로 끝나는지) 검사합니다."""
+    s = re.sub(r"^[①-⑩]\s*", "", str(text or "").strip()).strip()
+    if len(s) < 8:
         return True
     bad_markers = (
         "지문 내용과 다른 오답 선택지",
@@ -128,9 +128,22 @@ def _has_invalid_or_placeholder_choices(
         "플레이스홀더",
         "placeholder",
     )
+    if any(m.lower() in s.lower() for m in bad_markers):
+        return True
+    # 문장 중간에서 어절이 잘린 경우 감지
+    if re.search(r"(?:이|가|을|를|은|는|의|에|에서|으로|로|과|와|도|만|개|때문이|벗어날)$", s):
+        return True
+    return False
+
+
+def _has_invalid_or_placeholder_choices(
+    choices: Any,
+    expected_n: int,
+) -> bool:
+    if not isinstance(choices, list) or len(choices) != expected_n:
+        return True
     for ch in choices:
-        s = str(ch or "").strip()
-        if not s or any(m.lower() in s.lower() for m in bad_markers):
+        if _has_truncated_or_invalid_choice_text(str(ch or "")):
             return True
     return False
 
@@ -182,10 +195,10 @@ def _ensure_korean_question_and_choices(
     prompt = (
         "다음 퀴즈 문항/선택지/해설이 영어나 외국어로 작성되었습니다. "
         "아래 지문과 주제에 맞춰 모든 항목을 자연스러운 한국어로 번역·재작성하세요.\n"
-        "선지 앞의 ①, ②, ③, ④, ⑤ 기호와 개수는 그대로 유지하세요.\n"
+        "선지 앞의 ①, ②, ③, ④, ⑤ 기호와 개수는 그대로 유지하고 문장을 끝까지 완성하세요.\n"
         "JSON만 출력하세요.\n"
         f"주제: {topic}\n"
-        f"지문: {passage[:1200]}\n"
+        f"지문: {passage[:1500]}\n"
         f"원본: {json.dumps(payload, ensure_ascii=False)}\n\n"
         '출력 형식: {"stem": "한국어 문항", "choices": ["① ..."],'
         ' "explanation": "한국어 해설"}'
@@ -382,7 +395,7 @@ def _normalize_single_question_via_plugin(
             )
             fallback_choices = [
                 f"{circle_nums[i]} {topic or '제시 지문'} 핵심 내용에 부합하는"
-                f" 설명({i + 1})"
+                f" 설명({i + 1})이다."
                 for i in range(num_choices)
             ]
             ans_idx_list = _pick_random_answer_indices(num_choices, num_correct)
@@ -644,12 +657,14 @@ def generate_and_save_quiz_with_graph(
 
     def node_fetch_rag(state: QuizGenState) -> Dict[str, Any]:
         query = state.get("rag_query") or state.get("keyword")
-        articles = fetch_articles_fn(query, max(limit * 3, 12))
-        return {"articles": articles or []}
+        fetched = fetch_articles_fn(query, max(limit * 6, 24)) or []
+        shuffled = list(fetched)
+        random.shuffle(shuffled)
+        return {"articles": shuffled}
 
     def node_judge_relevance(state: QuizGenState) -> Dict[str, Any]:
         target_topic = (state.get("keyword") or "").strip()
-        articles = state.get("articles") or []
+        articles = list(state.get("articles") or [])
         retry_cnt = int(state.get("rag_retry_count") or 0)
 
         if not articles:
@@ -675,7 +690,7 @@ def generate_and_save_quiz_with_graph(
                     or ""
                 ).strip()
             ]
-            pool = valid_articles or articles
+            pool = list(valid_articles or articles)
             random.shuffle(pool)
             picked = pool[: max(limit, 4)]
             titles = [str(a.get("title") or "") for a in picked if a.get("title")]
@@ -694,10 +709,15 @@ def generate_and_save_quiz_with_graph(
                 "rag_feedback": "",
             }
 
+        # 매번 다른 기사 조합이 선택되도록 후보 풀에서 무작위 표본 추출
+        sample_pool = list(articles)
+        random.shuffle(sample_pool)
+        candidate_slice = sample_pool[: min(len(sample_pool), 14)]
+
         kw_low = target_topic.lower()
         direct_matched = [
             a
-            for a in articles
+            for a in candidate_slice
             if kw_low
             in (
                 f"{a.get('title') or ''} {a.get('category') or ''}"
@@ -715,12 +735,12 @@ def generate_and_save_quiz_with_graph(
                     a.get("facts") or a.get("summary") or a.get("opinion") or ""
                 )[:140],
             }
-            for i, a in enumerate(articles[:10])
+            for i, a in enumerate(candidate_slice)
         ]
 
         prompt = (
-            "하이브리드 RAG Top-K 검색 결과 중 요청 주제와 관련이 있거나 출제 소재로"
-            " 활용할 수 있는 기사 idx를 고르세요.\n"
+            "제공된 후보 기사 목록에서 요청 주제와 관련이 있거나 출제 소재로"
+            " 활용할 수 있는 기사 idx를 다양하게 고르세요.\n"
             f"요청 주제: {target_topic}\n"
             f"사용자 요청: {state['user_text'][:120]}\n"
             "명백한 무관 기사만 제외하고 JSON만 출력하세요: "
@@ -738,11 +758,12 @@ def generate_and_save_quiz_with_graph(
                 i_val = int(idx)
             except (TypeError, ValueError):
                 continue
-            if 0 <= i_val < len(articles[:10]) and i_val not in valid_indices:
+            if 0 <= i_val < len(candidate_slice) and i_val not in valid_indices:
                 valid_indices.append(i_val)
 
-        filtered = [articles[:10][i] for i in valid_indices]
+        filtered = [candidate_slice[i] for i in valid_indices]
         if not filtered and direct_matched:
+            random.shuffle(direct_matched)
             filtered = direct_matched[: max(limit * 2, 6)]
 
         if filtered:
@@ -756,7 +777,8 @@ def generate_and_save_quiz_with_graph(
                         and str(a.get("title") or "").strip().lower()[:30]
                         in used_low
                     )
-                    else 0
+                    else 0,
+                    random.random(),
                 ),
             )
             return {
@@ -821,7 +843,7 @@ def generate_and_save_quiz_with_graph(
         }
 
     def node_plan_design(state: QuizGenState) -> Dict[str, Any]:
-        articles = state.get("articles") or []
+        articles = list(state.get("articles") or [])
         q_type = state.get("question_type") or resolved_type
         spec = get_quiz_type_spec(q_type)
 
@@ -849,9 +871,11 @@ def generate_and_save_quiz_with_graph(
             for i, a in enumerate(articles[:8])
         ]
 
-        picked_axis = random.choice(_QUIZ_AXES)
+        shuffled_axes = list(_QUIZ_AXES)
+        random.shuffle(shuffled_axes)
+        picked_axis = shuffled_axes[0]
         existing_ctx_str = state.get("existing_ctx") or ""
-        for ax in _QUIZ_AXES:
+        for ax in shuffled_axes:
             if ax["name"] not in existing_ctx_str:
                 picked_axis = ax
                 break
@@ -862,7 +886,7 @@ def generate_and_save_quiz_with_graph(
             "확보된 기사 수, 문제 유형, 그리고 이전 문제들과 차별화되는 출제 축을 반영해"
             " 반영할 기사 수(display_article_count)와 출제 각도(angle)를 JSON으로"
             " 결정하세요.\n"
-            f"1. display_article_count는 1 이상 {max(1, min(avail_cnt, 8))} 이하"
+            f"1. display_article_count는 1 이상 {max(1, min(avail_cnt, 6))} 이하"
             " 정수\n"
             f"2. 이번 출제 축: [{picked_axis['name']}] ({picked_axis['guide']})\n"
             "3. 기존 출제 이력과 같은 질문·관점·사례 반복을 피하도록 설계\n"
@@ -880,13 +904,17 @@ def generate_and_save_quiz_with_graph(
             + ("\n".join(titles_preview) if titles_preview else "(없음)")
         )
         parsed = _extract_json_obj(llm_call_fn(prompt, 3200)) or {}
-        max_allowed = max(1, min(avail_cnt if avail_cnt > 0 else 1, 8))
-        default_cnt = min(max_allowed, 2 if is_essay else 3)
+        max_allowed = max(1, min(avail_cnt if avail_cnt > 0 else 1, 6))
+        default_cnt = min(max_allowed, random.choice([2, 3]))
         try:
             chosen_cnt = int(parsed.get("display_article_count"))
         except (TypeError, ValueError):
             chosen_cnt = default_cnt
         chosen_cnt = max(1, min(chosen_cnt, max_allowed))
+
+        selected_pool = list(articles)
+        random.shuffle(selected_pool)
+        chosen_articles = selected_pool[:chosen_cnt] if selected_pool else []
 
         plan = {
             "is_essay": is_essay,
@@ -905,11 +933,11 @@ def generate_and_save_quiz_with_graph(
         return {
             "design_plan": plan,
             "source_display_limit": chosen_cnt,
-            "articles": articles[:chosen_cnt] if articles else [],
+            "articles": chosen_articles,
         }
 
     def node_generate_passage(state: QuizGenState) -> Dict[str, Any]:
-        articles = state.get("articles") or []
+        articles = list(state.get("articles") or [])
         disp_limit = int(state.get("source_display_limit") or len(articles) or 1)
         used_slice = articles[:disp_limit]
         flow_info = classify_articles_flow(used_slice)
@@ -939,7 +967,7 @@ def generate_and_save_quiz_with_graph(
             "- '[1]', '사실:', '관점(비판):' 같은 기사 요약 태그나 번호 목록을"
             " 절대 쓰지 마세요.\n"
             "- 도입 → 전개 → 쟁점/한계 → 정리의 흐름이 자연스럽게 이어지는"
-            " 문단형 지문으로 작성하고, 중간에 문장을 끊지 마세요.\n"
+            " 문단형 지문으로 작성하고, 마지막 문장까지 온점(.)으로 완결하세요.\n"
             + (f"참고 알림: {rag_warn}\n" if rag_warn else "")
             + "\n반드시 아래 JSON 형식으로만 출력하세요:\n"
             "{\n"
@@ -1182,9 +1210,9 @@ def generate_and_save_quiz_with_graph(
                 "no": i + 1,
                 "is_correct": truth_mask[i],
                 "expected_role": (
-                    "정답(지문 근거와 일치하는 진술)"
+                    "정답(지문 근거와 일치하는 완결된 문장/명사구)"
                     if truth_mask[i]
-                    else "오답(지문 사실·인과·범위를 변형한 그럴듯한 오답)"
+                    else "오답(지문 사실·인과·범위를 변형하되 문장이 끝까지 완결된 그럴듯한 오답)"
                 ),
             }
             for i in range(st_n)
@@ -1206,6 +1234,8 @@ def generate_and_save_quiz_with_graph(
             "- is_correct가 true인 번호는 지문에 근거한 맞는 진술로 작성하세요.\n"
             "- is_correct가 false인 번호는 지문의 사실·조건·인과관계를 비튼"
             " 구체적 오답으로 작성하세요.\n"
+            "- 각 선택지는 중간에 어절이나 단어가 잘리지 않고 완결된 문장 또는"
+            " 명사구로 끝맺으세요.\n"
             "- 선택지끼리 표현이나 의미가 겹치지 않게 서로 다른 논점·근거를"
             " 담으세요.\n"
             "- '오답 선택지 1', '선택지 2', '플레이스홀더' 같은 임시/예시 문구는"
@@ -1218,7 +1248,7 @@ def generate_and_save_quiz_with_graph(
             )
             + "\n반드시 아래 JSON 형식으로만 출력하세요:\n"
             "{\n"
-            '  "choices": ["① 구체적 선택지 내용", "② 구체적 선택지 내용"],\n'
+            '  "choices": ["① 완결된 선택지 내용.", "② 완결된 선택지 내용."],\n'
             f'  "answer_indices": {active_ans_indices},\n'
             '  "explanation": "각 선택지의 정오 근거를 포함한 상세 해설"\n'
             "}"
@@ -1231,13 +1261,12 @@ def generate_and_save_quiz_with_graph(
         if _has_invalid_or_placeholder_choices(candidate_choices, st_n):
             repair_prompt = (
                 f"{_KOREAN_ONLY_RULE}\n"
-                f"배경 지문:\n{str(draft.get('passage') or '')[:1600]}\n\n"
+                f"배경 지문:\n{str(draft.get('passage') or '')[:1800]}\n\n"
                 f"문항: {first_q.get('stem') or ''}\n"
                 f"정답 번호: {active_ans_indices}\n"
                 f"해설: {first_q.get('explanation') or ''}\n\n"
                 f"반드시 아래 슬롯 명세대로 정확히 {st_n}개 선택지를 완성하세요.\n"
-                "임시 문구 없이 각 번호의 is_correct(true/false)에 맞는 완결된"
-                " 한국어 선택지 문장만 출력하세요.\n"
+                "문장 중간이 잘리지 않도록 완결된 한국어 선택지 문장으로 작성하세요.\n"
                 f"슬롯 명세: {json.dumps(choice_slots, ensure_ascii=False)}\n\n"
                 'JSON만 출력: {"choices": ["① ...", "② ..."],'
                 ' "explanation": "해설"}'
@@ -1303,9 +1332,10 @@ def generate_and_save_quiz_with_graph(
         q_list = quiz.get("questions") or []
         first_q = q_list[0] if q_list and isinstance(q_list[0], dict) else {}
         stem_text = str(first_q.get("stem") or "").strip()
+        choices_list = first_q.get("choices") or []
 
         if _is_mostly_english_text(stem_text) or any(
-            _is_mostly_english_text(c) for c in (first_q.get("choices") or [])
+            _is_mostly_english_text(c) for c in choices_list
         ):
             return {
                 "quality_report": {
@@ -1314,6 +1344,21 @@ def generate_and_save_quiz_with_graph(
                     "feedback": (
                         "문항과 선택지가 영어로 작성되었습니다. 반드시 한국어로만"
                         " 작성하세요."
+                    ),
+                },
+                "retry_count": next_retry,
+            }
+
+        if choices_list and any(
+            _has_truncated_or_invalid_choice_text(str(c or "")) for c in choices_list
+        ):
+            return {
+                "quality_report": {
+                    "passed": False,
+                    "score": 0.3,
+                    "feedback": (
+                        "선택지 중 중간에 잘리거나 불완전하게 끝난 항목이 있습니다."
+                        " 모든 선택지를 끝까지 완결된 문장/명사구로 작성하세요."
                     ),
                 },
                 "retry_count": next_retry,
@@ -1364,8 +1409,8 @@ def generate_and_save_quiz_with_graph(
             "검증 항목:\n"
             "1. 서술형(is_essay=true)인데 선지형/객관식 문항처럼 구성되었거나"
             " 지문과 모순되는 점이 없는가?\n"
-            "2. 객관식(is_essay=false)인데 선택지(choices)가 누락되거나 정답"
-            " 번호가 비어있지 않은가?\n"
+            "2. 객관식(is_essay=false)인데 선택지(choices)가 누락되거나 중간에 잘렸거나"
+            " 정답 번호가 비어있지 않은가?\n"
             "3. 문제 지문과 문항 요구사항이 서로 논리적으로 맞물리는가?\n"
             "검증 대상 JSON:\n"
             f"{json.dumps(sanitized_for_judge, ensure_ascii=False)[:3000]}\n\n"
@@ -1607,7 +1652,7 @@ def regenerate_quiz_from_record(
             f"반드시 객관식 1문항으로 재탄생시키세요. choices에 정확히 {n_cnt}개"
             " 선택지를 넣고, "
             f"정답 번호(answer_indices)는 {target_indices}로 설정한 뒤"
-            " 정답/오답 선지와 해설(explanation)을 작성하세요."
+            " 완결된 정답/오답 선지와 해설(explanation)을 작성하세요."
         )
     )
 
