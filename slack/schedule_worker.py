@@ -6,15 +6,15 @@ from typing import Any, Dict, List, Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from crawler.news.plan_sources_from_request import execute_rss_request
-from crawler.rss_base_crawler import crawl_multiple_rss_sources
+from NEWS.crawler.plan_sources_from_request import execute_rss_request
+from NEWS.crawler.rss_base_crawler import crawl_multiple_rss_sources
 from slack.llm_router import (
     extract_json,
     format_seconds_hms,
     invoke_llm_with_fallback,
     to_nonneg_float,
 )
-from storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_backend
+from NEWS.core.storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_backend
 
 _CRAWL_LOCK = threading.Lock()
 _CRAWL_STATE_LOCK = threading.Lock()
@@ -313,7 +313,7 @@ def parse_schedule_plan(user_text: str, chosen: Dict[str, Any]) -> Dict[str, Any
 
 def _build_multi_rss_configs(request_text: str, sqlite_path: str, mcp_tools: Any) -> List[Dict[str, Any]]:
     try:
-        from crawler.news.plan_sources_from_request import plan_sources_from_request
+        from NEWS.crawler.plan_sources_from_request import plan_sources_from_request
 
         planned = plan_sources_from_request(request_text)
         if isinstance(planned, dict) and planned.get("configs"):

@@ -107,11 +107,7 @@ def _persist_article_by_mode(
 
 
 def _get_router_llm_callable():
-    try:
         from slack.llm_router import get_last_used_model, get_router_llm
-        return get_router_llm, get_last_used_model
-    except ImportError:
-        from llm_router import get_last_used_model, get_router_llm
         return get_router_llm, get_last_used_model
 
 

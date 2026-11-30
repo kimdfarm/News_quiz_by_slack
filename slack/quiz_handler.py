@@ -37,7 +37,7 @@ from slack.llm_router import (
     resolve_quiz_keyword_with_llm,
     unwrap_tool_args,
 )
-from storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_backend
+from NEWS.core.storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_backend
 
 _ROOT_DIR = Path(__file__).resolve().parent.parent
 _PROJECT_DIR = str(_ROOT_DIR / "PROJECT")

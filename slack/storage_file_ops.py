@@ -13,7 +13,7 @@ from slack.llm_router import (
     resolve_positive_int_with_llm,
 )
 from slack.quiz_handler import import_quiz_json_to_project
-from storage_backend import DEFAULT_SQLITE_PATH, import_sqlite_file_data
+from NEWS.core.storage_backend import DEFAULT_SQLITE_PATH, import_sqlite_file_data
 
 _IMPORT_LOCK = threading.Lock()
 

@@ -3,7 +3,8 @@ import os
 import re
 import sys
 from typing import Any
-
+import threading
+from slack.news_mcp.slack_news_mcp_server import collect_rss_for_slack_tool
 from dotenv import load_dotenv
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
@@ -16,7 +17,7 @@ for _p in (_BASE_DIR, _THIS_DIR, _MCP_DIR):
     if os.path.isdir(_p) and _p not in sys.path:
         sys.path.insert(0, _p)
 
-from crawler.news.plan_sources_from_request import get_rss_crawling_guide, parse_help_topic
+from NEWS.crawler.plan_sources_from_request import get_rss_crawling_guide, parse_help_topic
 from slack.llm_router import choose_mcp_tool
 from slack.quiz_handler import (
     handle_quiz_db_manage,
@@ -34,14 +35,15 @@ from slack.schedule_worker import (
     start_rss_schedule,
 )
 from slack.storage_file_ops import handle_storage_action, process_slack_files
-from sqlite_store import init_sqlite_db
-from storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_backend
+from NEWS.crawler.sqlite_store import init_sqlite_db
+from NEWS.core.storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_backend
 
 load_dotenv()
 
 
 def _resolve_server_path() -> str:
     candidates = [
+        os.path.join(_BASE_DIR, "NEWS", "mcp", "news_mcp_server.py"),
         os.path.join(_MCP_DIR, "news_mcp_server.py"),
         os.path.join(_BASE_DIR, "news_mcp_server.py"),
     ]
@@ -103,9 +105,27 @@ def handle_mention(event, say, client):
         return
 
     if tool == "run_rss_by_request":
-        run_once_rss_request(request_text=user_text, say=say, mcp_tools=mcp_tools)
-        return
+        channel_id = event.get("channel") or ""
+        storage_mode = chosen.get("storage_mode") if isinstance(chosen, dict) else None
 
+        def _run_slack_rss() -> None:
+            try:
+                res = collect_rss_for_slack_tool(
+                    request_text=user_text,
+                    channel=channel_id,
+                    thread_ts=None,  # 스레드(답글)가 아닌 채널 메인에 메시지 2개 표시
+                    storage_mode=storage_mode,
+                )
+                if res.get("status") == "mode_updated":
+                    planned = res.get("planned") or {}
+                    say(
+                        text=planned.get("message") or "저장소 모드를 변경했습니다."
+                    )
+            except Exception as e:
+                say(text=f"⚠️ RSS 수집 중 오류가 발생했습니다: {e}")
+
+        threading.Thread(target=_run_slack_rss, daemon=True).start()
+        return
     if tool == "schedule_rss_collection":
         try:
             plan = parse_schedule_plan(user_text, chosen)

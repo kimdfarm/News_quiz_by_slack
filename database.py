@@ -21,13 +21,13 @@ def get_db_connection():
 def _should_use_sqlite_for_init() -> bool:
     db_url = (os.getenv("DATABASE_URL") or "").strip()
     try:
-        from crawler.news.storage_mode_config import (
+        from NEWS.crawler.news.storage_mode_config import (
             get_persisted_storage_mode,
             normalize_storage_mode,
         )
     except ImportError:
         try:
-            from crawler.news.storage_mode_config import (
+            from NEWS.crawler.news.storage_mode_config import (
                 get_persisted_storage_mode,
                 normalize_storage_mode,
             )
@@ -50,7 +50,7 @@ def _init_sqlite_fallback() -> str:
     try:
         from sqlite_store import init_sqlite_db
     except ImportError:
-        from crawler.sqlite_store import init_sqlite_db
+        from NEWS.crawler.sqlite_store import init_sqlite_db
     return init_sqlite_db()
 
 

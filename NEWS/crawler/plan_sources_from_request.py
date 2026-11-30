@@ -6,10 +6,7 @@ from typing import Any, Callable, Dict, List, Optional
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 
-try:
-    from slack.llm_router import extract_json, invoke_llm_with_fallback
-except ImportError:
-    from llm_router import extract_json, invoke_llm_with_fallback
+from slack.llm_router import extract_json, invoke_llm_with_fallback
 
 from NEWS.core.storage_state import (
     is_mode_only_request,
@@ -297,3 +294,43 @@ def execute_rss_request(
         "skipped_crawl": False,
         "message": message,
     }
+
+
+def parse_help_topic(text: str) -> Optional[str]:
+    """
+    예: "--help", "도움말", "--help rss", "도움말 저장소" 등에서 주제를 추출합니다.
+    도움말 요청이 아니면 None을 반환합니다.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+
+    lowered = cleaned.lower()
+    if lowered in ("--help", "-h", "help", "도움말"):
+        return "all"
+
+    for prefix in ("--help ", "-h ", "help ", "도움말 "):
+        if lowered.startswith(prefix):
+            topic = cleaned[len(prefix) :].strip()
+            return topic or "all"
+
+    return None
+
+
+def get_rss_crawling_guide(topic: Optional[str] = None) -> str:
+    """
+    요청된 주제에 맞는 RSS 수집 및 저장소 안내 문구를 반환합니다.
+    """
+    t = (topic or "all").strip().lower()
+    if t in ("storage", "db", "저장소", "sqlite", "postgres"):
+        return (
+            "*저장소 모드 안내*\n"
+            "• `sqlite` 또는 `postgres`로 전환을 요청할 수 있습니다.\n"
+            "• `.sqlite` / `.json` 파일 첨부를 통한 검증 및 병합도 지원합니다."
+        )
+    return (
+        "*RSS 뉴스 수집 도움말*\n"
+        "• 예: `연합/경제, 경향/IT 각각 3개씩 RSS 가져와줘`\n"
+        "• 수집 진행 중에는 메시지 1개를 실시간 수정(`chat.update`)하고, 끝나면 완료 메시지 1개를 보냅니다.\n"
+        "• 중단이 필요하면 `!stop`을 입력하세요."
+    )

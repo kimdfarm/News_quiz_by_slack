@@ -2,8 +2,6 @@ import os
 import sqlite3
 from typing import Any, Dict, Optional
 
-from mcp.server.fastmcp import FastMCP
-
 from database import get_db_connection
 from NEWS.core.storage_backend import (
     _resolve_sqlite_path,
@@ -26,7 +24,12 @@ from NEWS.crawler.rss_sources import load_press_rss_map
 from NEWS.crawler.server_reader import load_issues_with_perspectives
 from NEWS.router.tool_rag_router import retrieve_top_tools
 
-mcp = FastMCP("core-news-mcp")
+try:
+    from mcp.server.fastmcp import FastMCP as _MCPServerClass
+except ModuleNotFoundError:
+    from mcp.server.mcpserver import MCPServer as _MCPServerClass
+
+mcp = _MCPServerClass("core-news-mcp")
 
 
 def _collect_sqlite_stats(db_file: str) -> Dict[str, Any]:

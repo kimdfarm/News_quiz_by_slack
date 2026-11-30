@@ -13,7 +13,7 @@ from langchain_groq import ChatGroq
 from langchain_ollama import ChatOllama
 import requests
 
-from tool_rag_router import MCP_TOOL_REGISTRY, retrieve_top_tools
+from NEWS.router.tool_rag_router import MCP_TOOL_REGISTRY, retrieve_top_tools
 
 VALID_TOOLS = {item["tool"] for item in MCP_TOOL_REGISTRY} | {"none"}
 _LAST_USED_MODEL: Optional[str] = None
