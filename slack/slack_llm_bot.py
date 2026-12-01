@@ -1,25 +1,17 @@
+from datetime import datetime
 import importlib.util
+import json
 import os
 import re
 import sys
-from typing import Any
 import threading
-from slack.news_mcp.slack_news_mcp_server import (
-    collect_rss_for_slack_tool,
-    collect_selected_rss_for_slack,
-)
-from slack.news_mcp.rss_picker_ui import (
-    LIMIT_MODAL_CALLBACK_ID,
-    expire_active_picker,
-    handle_rss_picker_action,
-    handle_rss_picker_limit_modal_submit,
-    open_rss_picker,
-    open_rss_picker_for_slack_tool,
-    open_rss_picker_limit_modal,
-)
+from typing import Any, Dict, Optional
+
 from dotenv import load_dotenv
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
+
+from NEWS.core.schedule_planner import parse_schedule_plan
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _BASE_DIR = os.path.dirname(_THIS_DIR)
@@ -29,8 +21,36 @@ for _p in (_BASE_DIR, _THIS_DIR, _MCP_DIR):
     if os.path.isdir(_p) and _p not in sys.path:
         sys.path.insert(0, _p)
 
+from NEWS.core.storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_backend
 from NEWS.crawler.plan_sources_from_request import get_rss_crawling_guide, parse_help_topic
-from slack.llm_router import choose_mcp_tool
+from NEWS.crawler.sqlite_store import init_sqlite_db
+from slack.llm_router import choose_mcp_tool, unwrap_tool_args
+from slack.news_mcp.rss_picker_ui import (
+    LIMIT_MODAL_CALLBACK_ID,
+    SCHEDULE_MODAL_CALLBACK_ID,
+    expire_active_picker,
+    handle_rss_picker_action,
+    handle_rss_picker_limit_modal_submit,
+    handle_rss_picker_schedule_modal_submit,
+    open_rss_picker,
+    open_rss_picker_for_slack_tool,
+    open_rss_picker_limit_modal,
+    open_rss_picker_schedule_modal,
+)
+from slack.news_mcp.schedule_worker import (
+    get_schedule_status,
+    handle_stop_command,
+    start_rss_schedule,
+    stop_rss_schedule,
+)
+from slack.news_mcp.slack_news_mcp_server import (
+    collect_rss_for_slack_tool,
+    collect_selected_rss_for_slack,
+    reset_slack_runtime_context,
+    set_slack_runtime_context,
+    start_periodic_rss_schedule,
+    stop_periodic_rss_schedule,
+)
 from slack.quiz_handler import (
     handle_quiz_db_manage,
     handle_quiz_essay_modal_open,
@@ -39,16 +59,7 @@ from slack.quiz_handler import (
     handle_quiz_ui_submit,
     try_handle_quiz_thread_reply,
 )
-from slack.schedule_worker import (
-    build_schedule_request_with_llm,
-    handle_stop_command,
-    parse_schedule_plan,
-    run_once_rss_request,
-    start_rss_schedule,
-)
 from slack.storage_file_ops import handle_storage_action, process_slack_files
-from NEWS.crawler.sqlite_store import init_sqlite_db
-from NEWS.core.storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_backend
 
 load_dotenv()
 
@@ -72,9 +83,181 @@ _spec.loader.exec_module(mcp_tools)
 
 app = App(token=os.environ.get("SLACK_BOT_TOKEN"))
 
+_SCHEDULE_START_TOOLS = {"schedule_rss_collection", "start_periodic_rss_schedule"}
+_SCHEDULE_STOP_TOOLS = {"stop_rss_schedule", "stop_periodic_rss_schedule"}
+_SCHEDULE_STATUS_TOOLS = {"get_rss_schedule_status", "get_periodic_rss_schedule_status"}
+
 
 def _clean_mention_text(text: str) -> str:
     return re.sub(r"<@[A-Z0-9_]+>", "", text or "").strip()
+
+
+def _has_positive_number(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    try:
+        return float(str(val).strip()) > 0
+    except Exception:
+        return False
+
+
+def _has_valid_schedule_config(args: Dict[str, Any], user_text: str) -> bool:
+    req_text = str(
+        args.get("request_text") or args.get("user_request") or user_text or ""
+    ).strip()
+    if not req_text:
+        return False
+
+    has_interval = (
+        _has_positive_number(args.get("interval_seconds"))
+        or _has_positive_number(args.get("interval_minutes"))
+        or _has_positive_number(args.get("interval_hours"))
+        or bool(re.search(r"\d+(?:\.\d+)?\s*(?:시간|분|초)\s*(?:마다|텀|간격|에)", req_text))
+    )
+
+    until_val = str(args.get("until_iso") or args.get("deadline_iso") or "").strip()
+    has_deadline = (
+        bool(until_val and until_val.lower() not in ("null", "none"))
+        or _has_positive_number(args.get("duration_seconds"))
+        or _has_positive_number(args.get("duration_minutes"))
+        or _has_positive_number(args.get("duration_hours"))
+        or bool(re.search(r"\d+(?:\.\d+)?\s*(?:시간|분|초)\s*동안", req_text))
+        or bool(re.search(r"(?:월|화|수|목|금|토|일)(?:요일)?\s*\d{1,2}\s*시|\d{1,2}\s*시\s*(?:\d{1,2}\s*분)?\s*까지", req_text))
+    )
+
+    return bool(has_interval and has_deadline)
+
+
+def _has_valid_single_rss_config(args: Dict[str, Any], user_text: str) -> bool:
+    req_text = str(args.get("request_text") or user_text or "").strip()
+    if not req_text:
+        return False
+    # 추상적/모호한 수집 요청이면 UI로 유도
+    generic_only = re.fullmatch(
+        r"(?:뉴스|기사|정보|rss|수집|크롤링|가져와|모아줘|긁어와|해줘)+",
+        req_text.replace(" ", "").lower(),
+    )
+    return not bool(generic_only)
+
+
+def _open_fallback_picker_ui(
+    *,
+    channel_id: str,
+    client: Any,
+    limit: Any = None,
+    storage_mode: Optional[str] = None,
+    initial_run_mode: str = "once",
+    reason_text: Optional[str] = None,
+) -> None:
+    if not channel_id:
+        return
+    if reason_text:
+        try:
+            client.chat_postMessage(channel=channel_id, text=reason_text)
+        except Exception:
+            pass
+    open_rss_picker(
+        channel_id=channel_id,
+        client=client,
+        limit=limit,
+        storage_mode=storage_mode,
+    )
+    if initial_run_mode == "schedule":
+        from slack.news_mcp.rss_picker_ui import ACTIVE_RSS_PICKERS, _PICKER_LOCK, build_rss_picker_blocks
+
+        with _PICKER_LOCK:
+            session = ACTIVE_RSS_PICKERS.get(channel_id)
+            if session and session.get("ts"):
+                session["run_mode"] = "schedule"
+                blocks = build_rss_picker_blocks(session)
+                try:
+                    client.chat_update(
+                        channel=channel_id,
+                        ts=session["ts"],
+                        text="RSS 주기 스케줄 및 대상을 선택해 주세요.",
+                        blocks=blocks,
+                    )
+                except Exception:
+                    pass
+
+
+def _try_handle_schedule_tool(
+    tool_name: str,
+    chosen: Dict[str, Any],
+    *,
+    user_text: str,
+    channel_id: str,
+    client: Any,
+    say: Any,
+) -> bool:
+    if tool_name not in (
+        _SCHEDULE_START_TOOLS | _SCHEDULE_STOP_TOOLS | _SCHEDULE_STATUS_TOOLS
+    ):
+        return False
+
+    args = unwrap_tool_args(chosen if isinstance(chosen, dict) else {})
+    token = set_slack_runtime_context(
+        channel_id=channel_id,
+        client=client,
+        say=say,
+        mcp_tools=mcp_tools,
+    )
+    try:
+        if tool_name in _SCHEDULE_START_TOOLS:
+            if not _has_valid_schedule_config(args, user_text):
+                _open_fallback_picker_ui(
+                    channel_id=channel_id,
+                    client=client,
+                    limit=args.get("limit"),
+                    storage_mode=args.get("storage_mode"),
+                    initial_run_mode="schedule",
+                    reason_text="ℹ️ 스케줄 기간/주기 또는 대상 정보가 충분하지 않아 선택 UI를 열었습니다.",
+                )
+                return True
+
+            raw_res = start_periodic_rss_schedule(
+                user_request=str(args.get("user_request") or user_text),
+                interval_seconds=args.get("interval_seconds"),
+                until_iso=args.get("until_iso"),
+                duration_seconds=args.get("duration_seconds"),
+                request_text=args.get("request_text"),
+            )
+            parsed = json.loads(raw_res) if isinstance(raw_res, str) else (raw_res or {})
+            if isinstance(parsed, dict) and parsed.get("status") == "started":
+                say(
+                    text=(
+                        f"⏱️ *주기 RSS 수집 스케줄을 시작했어요.*\n"
+                        f"• 요청: `{parsed.get('request_text') or user_text}` ({parsed.get('target_summary') or '자동 매칭'})\n"
+                        f"• 구간: `{parsed.get('started_at')}` ~ `{parsed.get('deadline')}` (텀: `{parsed.get('interval_text')}`)"
+                    )
+                )
+            return True
+
+        if tool_name in _SCHEDULE_STOP_TOOLS:
+            stop_periodic_rss_schedule()
+            return True
+
+        if tool_name in _SCHEDULE_STATUS_TOOLS:
+            raw_status = get_schedule_status()
+            if not raw_status.get("active"):
+                say(text="ℹ️ 현재 실행 중인 주기 RSS 수집 스케줄이 없어요.")
+            else:
+                say(
+                    text=(
+                        f"📊 *현재 주기 RSS 수집 스케줄 상태*\n"
+                        f"• 요청: `{raw_status.get('request_text')}` ({raw_status.get('target_summary')})\n"
+                        f"• 구간: `{raw_status.get('started_at')}` ~ `{raw_status.get('deadline')}`\n"
+                        f"• 반복 텀: `{raw_status.get('interval_sec')}초` | 수집 중 여부: `{raw_status.get('is_crawling_now')}`"
+                    )
+                )
+            return True
+    except Exception as e:
+        say(text=f"⚠️ 스케줄 처리 중 오류가 발생했습니다: {e}")
+        return True
+    finally:
+        reset_slack_runtime_context(token)
+
+    return False
 
 
 @app.event("app_mention")
@@ -112,68 +295,130 @@ def handle_mention(event, say, client):
     chosen = choose_mcp_tool(user_text)
     tool = chosen.get("tool", "none")
 
+    channel_id = event.get("channel") or ""
+    args = unwrap_tool_args(chosen if isinstance(chosen, dict) else {})
+
     if tool == "none":
+        if re.search(r"(?:rss|언론|기사|뉴스|수집|크롤링|스케줄|주기)", user_text.lower()):
+            _open_fallback_picker_ui(
+                channel_id=channel_id,
+                client=client,
+                initial_run_mode="schedule" if "스케줄" in user_text or "주기" in user_text else "once",
+                reason_text="ℹ️ 요청 구성을 정확히 맞추기 위해 RSS 선택/스케줄 UI를 열었습니다.",
+            )
+            return
         say(text="그런 기능은 없어요.")
         return
 
+    if tool in _SCHEDULE_START_TOOLS:
+        if not _has_valid_schedule_config(args, user_text):
+            _open_fallback_picker_ui(
+                channel_id=channel_id,
+                client=client,
+                limit=args.get("limit"),
+                storage_mode=args.get("storage_mode"),
+                initial_run_mode="schedule",
+                reason_text="ℹ️ 스케줄 기간/주기 또는 대상 정보가 충분하지 않아 선택 UI를 열었습니다.",
+            )
+            return
+
+        received_at = datetime.now()
+
+        def _start_schedule_bg() -> None:
+            token = set_slack_runtime_context(
+                channel_id=channel_id,
+                client=client,
+                say=say,
+                mcp_tools=mcp_tools,
+            )
+            try:
+                plan = parse_schedule_plan(
+                    user_text=str(args.get("user_request") or user_text),
+                    chosen=args,
+                    reference_now=received_at,
+                )
+                started_plan = start_rss_schedule(
+                    plan=plan,
+                    channel_id=channel_id,
+                    client=client,
+                    say=say,
+                    mcp_tools=mcp_tools,
+                )
+                say(
+                    text=(
+                        f"⏱️ *주기 RSS 수집 스케줄을 시작했어요.*\n"
+                        f"• 요청: `{started_plan.get('request_text') or user_text}` ({started_plan.get('target_summary') or '자동 매칭'})\n"
+                        f"• 구간: `{started_plan.get('started_at_iso')}` ~ `{started_plan.get('deadline_iso')}` (텀: `{started_plan.get('interval_text')}`)"
+                    )
+                )
+            except Exception as e:
+                say(text=f"⚠️ 스케줄 처리 중 오류가 발생했습니다: {e}")
+            finally:
+                reset_slack_runtime_context(token)
+
+        threading.Thread(target=_start_schedule_bg, daemon=True).start()
+        return
+
+    if _try_handle_schedule_tool(
+        tool,
+        chosen,
+        user_text=user_text,
+        channel_id=channel_id,
+        client=client,
+        say=say,
+    ):
+        return
+
     if tool == "run_rss_by_request":
-        channel_id = event.get("channel") or ""
+        storage_mode = args.get("storage_mode")
+        if not _has_valid_single_rss_config(args, user_text):
+            _open_fallback_picker_ui(
+                channel_id=channel_id,
+                client=client,
+                limit=args.get("limit"),
+                storage_mode=storage_mode,
+                initial_run_mode="once",
+                reason_text="ℹ️ 수집 대상이 명확하지 않아 RSS 선택 UI를 열었습니다.",
+            )
+            return
+
         if channel_id and not event.get("bot_id") and event.get("subtype") != "bot_message":
             expire_active_picker(
                 channel_id=channel_id,
                 client=client,
                 reason="새 채팅이 입력되어 이전 RSS 수동 선택 창은 비활성화되었습니다.",
             )
-        storage_mode = chosen.get("storage_mode") if isinstance(chosen, dict) else None
 
         def _run_slack_rss() -> None:
             try:
+                req_text = str(args.get("request_text") or user_text)
                 res = collect_rss_for_slack_tool(
-                    request_text=user_text,
+                    request_text=req_text,
                     channel=channel_id,
                     thread_ts=None,
                     storage_mode=storage_mode,
                 )
                 if res.get("status") == "skipped":
-                    open_rss_picker(
+                    _open_fallback_picker_ui(
                         channel_id=channel_id,
                         client=client,
+                        limit=args.get("limit"),
                         storage_mode=storage_mode,
+                        initial_run_mode="once",
+                        reason_text="ℹ️ 자동 매칭된 RSS 대상이 없어 선택 UI를 열었습니다.",
                     )
-                if res.get("status") == "mode_updated":
+                elif res.get("status") == "mode_updated":
                     planned = res.get("planned") or {}
-                    say(
-                        text=planned.get("message") or "저장소 모드를 변경했습니다."
-                    )
+                    say(text=planned.get("message") or "저장소 모드를 변경했습니다.")
             except Exception as e:
                 say(text=f"⚠️ RSS 수집 중 오류가 발생했습니다: {e}")
 
         threading.Thread(target=_run_slack_rss, daemon=True).start()
         return
-    if tool == "schedule_rss_collection":
-        try:
-            plan = parse_schedule_plan(user_text, chosen)
-            plan["request_text"] = build_schedule_request_with_llm(
-                user_text=user_text,
-                chosen=chosen,
-                call_llm_fn=None,
-            )
-            start_rss_schedule(
-                plan=plan,
-                channel_id=event.get("channel"),
-                client=client,
-                say=say,
-                mcp_tools=mcp_tools,
-            )
-        except Exception as e:
-            say(text=f"⚠️ 주기 수집 예약 실패: {e}")
-        return
 
-    # 1) 사용자가 직접 언론사/카테고리를 고르려는 커스텀 RSS 요청 -> MCP 툴로 피커 실행
     if tool in ("open_rss_picker_for_slack_tool", "custom_rss_picker"):
-        channel_id = event.get("channel") or ""
-        limit = chosen.get("limit") if isinstance(chosen, dict) else None
-        storage_mode = chosen.get("storage_mode") if isinstance(chosen, dict) else None
+        limit = args.get("limit")
+        storage_mode = args.get("storage_mode")
 
         res = open_rss_picker_for_slack_tool(
             channel=channel_id,
@@ -184,11 +429,7 @@ def handle_mention(event, say, client):
         if res.get("status") != "ok":
             say(text=f"⚠️ 선택 창을 열지 못했습니다: {res.get('message', '알 수 없는 오류')}")
         return
-    # 2) 도구가 비어 있을 때(알 수 없는 요청) -> 커스텀 피커와 별도로 처리
-    if tool == "none":
-        say(text="그런 기능은 없어요.")
-        return
-    
+
     if tool in ("get_recent_news_for_quiz", "create_quiz_with_template"):
         handle_quiz_generate(
             event=event,
@@ -214,7 +455,7 @@ def handle_mention(event, say, client):
             mcp_tools=mcp_tools,
         )
         return
-    
+
     handle_storage_action(
         tool=tool,
         user_text=user_text,
@@ -242,10 +483,17 @@ def handle_essay_modal_open_action(ack, body, client):
     ack()
     handle_quiz_essay_modal_open(body=body, client=client)
 
+
 @app.action("rss_picker_limit_edit")
 def handle_rss_picker_limit_edit_action(ack, body, client):
     ack()
     open_rss_picker_limit_modal(body=body, client=client)
+
+
+@app.action("rss_picker_schedule_edit")
+def handle_rss_picker_schedule_edit_action(ack, body, client):
+    ack()
+    open_rss_picker_schedule_modal(body=body, client=client)
 
 
 @app.view(LIMIT_MODAL_CALLBACK_ID)
@@ -255,6 +503,16 @@ def handle_rss_picker_limit_modal_view(ack, body, client):
         ack(**result)
     else:
         ack()
+
+
+@app.view(SCHEDULE_MODAL_CALLBACK_ID)
+def handle_rss_picker_schedule_modal_view(ack, body, client):
+    result = handle_rss_picker_schedule_modal_submit(body=body, client=client)
+    if result:
+        ack(**result)
+    else:
+        ack()
+
 
 @app.view("quiz_essay_modal_submit")
 def handle_essay_modal_submit_view(ack, body, client):
@@ -304,7 +562,36 @@ def handle_rss_picker_actions(ack, body, client):
     ack()
     action_id = ((body.get("actions") or [{}])[0]).get("action_id") or ""
 
-    def _on_submit(ch: str, mode: str, selected: list[str], lim, st_mode) -> None:
+    def _on_submit(
+        ch: str,
+        mode: str,
+        selected: list[str],
+        lim: Any,
+        st_mode: Optional[str],
+        schedule_cfg: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if schedule_cfg and schedule_cfg.get("enabled"):
+            limit_hint = f" {lim}개씩" if lim is not None else ""
+            req_text = f"{mode}:{','.join(selected)}{limit_hint}".strip()
+            plan = {
+                "started_at": datetime.now(),
+                "deadline": schedule_cfg["deadline"],
+                "interval_sec": schedule_cfg["interval_seconds"],
+                "request_text": req_text,
+            }
+            threading.Thread(
+                target=start_rss_schedule,
+                kwargs={
+                    "plan": plan,
+                    "channel_id": ch,
+                    "client": client,
+                    "say": lambda text: client.chat_postMessage(channel=ch, text=text),
+                    "mcp_tools": mcp_tools,
+                },
+                daemon=True,
+            ).start()
+            return
+
         threading.Thread(
             target=collect_selected_rss_for_slack,
             args=(ch, mode, selected, lim, st_mode),

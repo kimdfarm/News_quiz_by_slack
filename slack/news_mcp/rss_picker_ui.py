@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta
 import importlib
 import json
 import math
@@ -17,6 +18,38 @@ DEFAULT_RSS_LIMIT = 5
 MIN_RSS_LIMIT = 1
 MAX_RSS_LIMIT = 50
 LIMIT_MODAL_CALLBACK_ID = "rss_picker_limit_modal_submit"
+SCHEDULE_MODAL_CALLBACK_ID = "rss_picker_schedule_modal_submit"
+
+DEFAULT_INTERVAL_HOURS = 0
+DEFAULT_INTERVAL_MINUTES = 5
+MIN_INTERVAL_SECONDS = 5
+MAX_INTERVAL_MINUTES = 1440
+
+WEEKDAY_MAP_KR: Dict[str, int] = {
+    "월": 0,
+    "월요일": 0,
+    "화": 1,
+    "화요일": 1,
+    "수": 2,
+    "수요일": 2,
+    "목": 3,
+    "목요일": 3,
+    "금": 4,
+    "금요일": 4,
+    "토": 5,
+    "토요일": 5,
+    "일": 6,
+    "일요일": 6,
+}
+WEEKDAY_NAMES_KR: List[str] = [
+    "월요일",
+    "화요일",
+    "수요일",
+    "목요일",
+    "금요일",
+    "토요일",
+    "일요일",
+]
 
 
 def get_rss_sources_map() -> Dict[str, Any]:
@@ -71,6 +104,13 @@ def _safe_parse_int(raw_val: Any, default: Optional[int] = DEFAULT_RSS_LIMIT) ->
         return default
 
 
+def _clamp_int(val: Any, min_v: int, max_v: int, default: int) -> int:
+    parsed = _safe_parse_int(val, default=default)
+    if parsed is None:
+        return default
+    return max(min_v, min(max_v, parsed))
+
+
 def _normalize_limit(val: Any) -> Optional[int]:
     """None 또는 0 이하는 최대(None)로, 양수는 MIN~MAX 범위로 정규화합니다."""
     parsed = _safe_parse_int(val, default=DEFAULT_RSS_LIMIT)
@@ -79,6 +119,180 @@ def _normalize_limit(val: Any) -> Optional[int]:
     if parsed <= 0:
         return None
     return max(MIN_RSS_LIMIT, min(MAX_RSS_LIMIT, parsed))
+
+
+def _get_duration_hm(session: Dict[str, Any]) -> tuple[int, int]:
+    """N시간 M분 동안 모드의 독립 (hours, minutes) 반환. 0시간 0분이면 최소 1분 보장."""
+    h = _clamp_int(session.get("duration_hours"), 0, 72, 0)
+    m = _clamp_int(session.get("duration_minutes"), 0, 59, 10)
+    if h == 0 and m == 0:
+        m = 1
+    return h, m
+
+
+def _get_interval_hm(session: Dict[str, Any]) -> tuple[int, int]:
+    """반복 주기의 독립 (hours, minutes) 반환. 0시간 0분이면 최소 1분 보장."""
+    h = _clamp_int(
+        session.get("interval_hours"),
+        0,
+        48,
+        DEFAULT_INTERVAL_HOURS,
+    )
+    m = _clamp_int(
+        session.get("interval_minutes"),
+        0,
+        59,
+        DEFAULT_INTERVAL_MINUTES,
+    )
+    if h == 0 and m == 0:
+        m = 1
+    return h, m
+
+
+def _get_interval_seconds(session: Dict[str, Any]) -> float:
+    h, m = _get_interval_hm(session)
+    total_sec = float(h * 3600 + m * 60)
+    return max(float(MIN_INTERVAL_SECONDS), total_sec)
+
+
+def _format_hm_label(hours: int, minutes: int, suffix: str = "") -> str:
+    if hours and minutes:
+        core = f"{hours}시간 {minutes}분"
+    elif hours:
+        core = f"{hours}시간"
+    else:
+        core = f"{minutes}분"
+    return f"{core}{suffix}".strip()
+
+
+def _get_until_wd_hms(session: Dict[str, Any]) -> tuple[Optional[int], int, int, int]:
+    """독립된 (요일 또는 None, 시, 분, 초) 반환"""
+    raw_wd = session.get("until_weekday")
+    wd: Optional[int]
+    if raw_wd is None or raw_wd == "":
+        wd = None
+    else:
+        wd = _clamp_int(raw_wd, 0, 6, 0)
+    hour = _clamp_int(session.get("until_hour"), 0, 23, 18)
+    minute = _clamp_int(session.get("until_minute"), 0, 59, 0)
+    second = _clamp_int(session.get("until_second"), 0, 59, 0)
+    return wd, hour, minute, second
+
+
+def _resolve_target_deadline(session: Dict[str, Any], now: Optional[datetime] = None) -> datetime:
+    base = now or datetime.now()
+    period_mode = session.get("period_mode", "duration")
+
+    if period_mode == "duration":
+        dh, dm = _get_duration_hm(session)
+        return base + timedelta(hours=dh, minutes=dm)
+
+    wd, hour, minute, second = _get_until_wd_hms(session)
+    if wd is not None:
+        days_ahead = (wd - base.weekday()) % 7
+        candidate = (base + timedelta(days=days_ahead)).replace(
+            hour=hour, minute=minute, second=second, microsecond=0
+        )
+        if candidate <= base:
+            candidate += timedelta(days=7)
+        return candidate
+
+    candidate = base.replace(
+        hour=hour, minute=minute, second=second, microsecond=0
+    )
+    if candidate <= base:
+        candidate += timedelta(days=1)
+    return candidate
+
+
+def _format_period_summary(session: Dict[str, Any]) -> str:
+    period_mode = session.get("period_mode", "duration")
+    if period_mode == "duration":
+        dh, dm = _get_duration_hm(session)
+        return _format_hm_label(dh, dm, " 동안")
+
+    wd, hour, minute, second = _get_until_wd_hms(session)
+    time_str = f"{hour:02d}시 {minute:02d}분 {second:02d}초까지"
+    if wd is not None:
+        return f"{WEEKDAY_NAMES_KR[wd]} {time_str}"
+    return f"오늘/다음 {time_str}"
+
+
+def _parse_duration_hm_input(raw_text: str) -> Optional[tuple[int, int]]:
+    """'1시간 30분', '90분', '2시간', '45' 등을 독립 (hours, minutes)로 파싱합니다."""
+    s = (raw_text or "").strip()
+    if not s:
+        return None
+    h_match = re.search(r"(\d+)\s*시간", s)
+    m_match = re.search(r"(\d+)\s*분", s)
+    if h_match or m_match:
+        h = int(h_match.group(1)) if h_match else 0
+        m = int(m_match.group(1)) if m_match else 0
+        if h == 0 and m == 0:
+            return None
+        extra_h, rem_m = divmod(h * 60 + m, 60)
+        return _clamp_int(extra_h, 0, 72, 0), rem_m
+
+    num = _safe_parse_int(s, default=None)
+    if num is not None and num > 0:
+        h, m = divmod(num, 60)
+        return _clamp_int(h, 0, 72, 0), m
+    return None
+
+
+def _parse_until_target_input(raw_text: str) -> Optional[Dict[str, Any]]:
+    """
+    '금요일 18시 30분 15초', '수요일 17시', '15시 20분', '14:05:30', '14:05' 등을 파싱합니다.
+    """
+    s = (raw_text or "").strip()
+    if not s:
+        return None
+
+    weekday_idx: Optional[int] = None
+    for token, idx in WEEKDAY_MAP_KR.items():
+        if re.search(rf"(?:^|\s){re.escape(token)}(?=\s|$|\d)", s):
+            weekday_idx = idx
+            break
+
+    hour: Optional[int] = None
+    minute: int = 0
+    second: int = 0
+
+    hms_match = re.search(
+        r"(\d{1,2})\s*시(?:\s*(\d{1,2})\s*분)?(?:\s*(\d{1,2})\s*초)?",
+        s,
+    )
+    colon_match = re.search(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b", s)
+
+    if hms_match and ("시" in s):
+        hour = int(hms_match.group(1))
+        minute = int(hms_match.group(2)) if hms_match.group(2) else 0
+        second = int(hms_match.group(3)) if hms_match.group(3) else 0
+    elif colon_match:
+        hour = int(colon_match.group(1))
+        minute = int(colon_match.group(2))
+        second = int(colon_match.group(3)) if colon_match.group(3) else 0
+    else:
+        nums = re.findall(r"\d+", s)
+        if nums:
+            hour = int(nums[0])
+            minute = int(nums[1]) if len(nums) > 1 else 0
+            second = int(nums[2]) if len(nums) > 2 else 0
+
+    if (
+        hour is None
+        or not (0 <= hour <= 23)
+        or not (0 <= minute <= 59)
+        or not (0 <= second <= 59)
+    ):
+        return None
+
+    return {
+        "until_weekday": weekday_idx,
+        "until_hour": hour,
+        "until_minute": minute,
+        "until_second": second,
+    }
 
 
 def _is_max_limit(session: Dict[str, Any]) -> bool:
@@ -297,7 +511,6 @@ def build_rss_picker_blocks(session: Dict[str, Any]) -> List[Dict[str, Any]]:
         }
     )
 
-    # 1줄: (<) (버튼 / 직접입력) (>)   (최대)
     blocks.append(
         {
             "type": "actions",
@@ -327,7 +540,6 @@ def build_rss_picker_blocks(session: Dict[str, Any]) -> List[Dict[str, Any]]:
         }
     )
 
-    # 2줄: 버튼 모드면 [-] [M] [+], 직접입력 모드면 [   M (숫자 입력)   ]
     if input_mode == "direct":
         blocks.append(
             {
@@ -366,6 +578,305 @@ def build_rss_picker_blocks(session: Dict[str, Any]) -> List[Dict[str, Any]]:
                 ],
             }
         )
+
+    # --- 스케줄 설정 섹션 (단발 / 주기 스케줄, 독립 기간, 독립 주기) ---
+    run_mode = session.get("run_mode", "once")  # "once" | "schedule"
+    run_mode_label = "단발 수집" if run_mode == "once" else "주기 스케줄"
+    period_mode = session.get("period_mode", "duration")  # "duration" | "until"
+    period_mode_label = "N시간 M분 동안" if period_mode == "duration" else "정해진 시각/요일까지"
+    period_summary = _format_period_summary(session)
+    ih, im = _get_interval_hm(session)
+    interval_label = _format_hm_label(ih, im, "마다")
+    sched_input_mode = session.get("sched_input_mode", "button")  # "button" | "direct"
+    sched_input_label = "버튼" if sched_input_mode == "button" else "직접입력"
+
+    blocks.append(
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": (
+                    f"*실행 방식:* `{run_mode_label}`"
+                    + (
+                        f"\n• *기간:* `{period_summary}` ({period_mode_label})\n"
+                        f"• *주기:* `{interval_label}`"
+                        if run_mode == "schedule"
+                        else " _(1회 즉시 수집)_"
+                    )
+                ),
+            },
+        }
+    )
+
+    blocks.append(
+        {
+            "type": "actions",
+            "block_id": "rss_picker_run_mode_bar",
+            "elements": [
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "<"},
+                    "action_id": "rss_picker_run_mode_prev",
+                },
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": run_mode_label},
+                    "action_id": "rss_picker_run_mode_noop",
+                },
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": ">"},
+                    "action_id": "rss_picker_run_mode_next",
+                },
+            ],
+        }
+    )
+
+    if run_mode == "schedule":
+        blocks.append(
+            {
+                "type": "actions",
+                "block_id": "rss_picker_period_mode_bar",
+                "elements": [
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "<"},
+                        "action_id": "rss_picker_period_mode_prev",
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": period_mode_label},
+                        "action_id": "rss_picker_period_mode_noop",
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": ">"},
+                        "action_id": "rss_picker_period_mode_next",
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": sched_input_label},
+                        "action_id": "rss_picker_sched_input_toggle",
+                    },
+                ],
+            }
+        )
+
+        if sched_input_mode == "direct":
+            blocks.append(
+                {
+                    "type": "actions",
+                    "block_id": "rss_picker_sched_direct_bar",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {
+                                "type": "plain_text",
+                                "text": f"기간/주기 직접 입력 ({period_summary} / {interval_label})",
+                            },
+                            "action_id": "rss_picker_schedule_edit",
+                        },
+                    ],
+                }
+            )
+        else:
+            if period_mode == "duration":
+                dh, dm = _get_duration_hm(session)
+                # 1줄: 독립 시간(< N시간 >)
+                blocks.append(
+                    {
+                        "type": "actions",
+                        "block_id": "rss_picker_dur_hour_bar",
+                        "elements": [
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": "<"},
+                                "action_id": "rss_picker_dur_hour_prev",
+                            },
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": f"{dh}시간"},
+                                "action_id": "rss_picker_dur_hour_noop",
+                            },
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": ">"},
+                                "action_id": "rss_picker_dur_hour_next",
+                            },
+                        ],
+                    }
+                )
+                # 2줄: 독립 분(- M분 +)
+                blocks.append(
+                    {
+                        "type": "actions",
+                        "block_id": "rss_picker_dur_min_bar",
+                        "elements": [
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": "-"},
+                                "action_id": "rss_picker_dur_min_dec",
+                            },
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": f"{dm}분"},
+                                "action_id": "rss_picker_dur_min_noop",
+                            },
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": "+"},
+                                "action_id": "rss_picker_dur_min_inc",
+                            },
+                        ],
+                    }
+                )
+            else:
+                wd, uh, um, us = _get_until_wd_hms(session)
+                wd_label = "매일(다음 시각)" if wd is None else WEEKDAY_NAMES_KR[wd]
+                # 1줄: 독립 요일(< 요일 >)
+                blocks.append(
+                    {
+                        "type": "actions",
+                        "block_id": "rss_picker_until_wd_bar",
+                        "elements": [
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": "<"},
+                                "action_id": "rss_picker_until_wd_prev",
+                            },
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": wd_label},
+                                "action_id": "rss_picker_until_wd_noop",
+                            },
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": ">"},
+                                "action_id": "rss_picker_until_wd_next",
+                            },
+                        ],
+                    }
+                )
+                # 2줄: 독립 시(< HH시 >)
+                blocks.append(
+                    {
+                        "type": "actions",
+                        "block_id": "rss_picker_until_hour_bar",
+                        "elements": [
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": "<"},
+                                "action_id": "rss_picker_until_hour_prev",
+                            },
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": f"{uh:02d}시"},
+                                "action_id": "rss_picker_until_hour_noop",
+                            },
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": ">"},
+                                "action_id": "rss_picker_until_hour_next",
+                            },
+                        ],
+                    }
+                )
+                # 3줄: 독립 분(- MM분 +)
+                blocks.append(
+                    {
+                        "type": "actions",
+                        "block_id": "rss_picker_until_min_bar",
+                        "elements": [
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": "-"},
+                                "action_id": "rss_picker_until_min_dec",
+                            },
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": f"{um:02d}분"},
+                                "action_id": "rss_picker_until_min_noop",
+                            },
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": "+"},
+                                "action_id": "rss_picker_until_min_inc",
+                            },
+                        ],
+                    }
+                )
+                # 4줄: 독립 초(- SS초 +)
+                blocks.append(
+                    {
+                        "type": "actions",
+                        "block_id": "rss_picker_until_sec_bar",
+                        "elements": [
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": "-"},
+                                "action_id": "rss_picker_until_sec_dec",
+                            },
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": f"{us:02d}초"},
+                                "action_id": "rss_picker_until_sec_noop",
+                            },
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": "+"},
+                                "action_id": "rss_picker_until_sec_inc",
+                            },
+                        ],
+                    }
+                )
+
+            # --- 주기: 독립 시간(< H시간 >) + 독립 분(- M분 +) ---
+            blocks.append(
+                {
+                    "type": "actions",
+                    "block_id": "rss_picker_interval_hour_bar",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": "<"},
+                            "action_id": "rss_picker_interval_hour_prev",
+                        },
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": f"주기 {ih}시간"},
+                            "action_id": "rss_picker_interval_hour_noop",
+                        },
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": ">"},
+                            "action_id": "rss_picker_interval_hour_next",
+                        },
+                    ],
+                }
+            )
+            blocks.append(
+                {
+                    "type": "actions",
+                    "block_id": "rss_picker_interval_step_bar",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": "-"},
+                            "action_id": "rss_picker_interval_dec",
+                        },
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": f"주기 {im}분"},
+                            "action_id": "rss_picker_interval_noop",
+                        },
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": "+"},
+                            "action_id": "rss_picker_interval_inc",
+                        },
+                    ],
+                }
+            )
 
     return blocks
 
@@ -422,6 +933,180 @@ def open_rss_picker_limit_modal(body: Dict[str, Any], client: Any) -> None:
             },
         },
     )
+
+
+def open_rss_picker_schedule_modal(body: Dict[str, Any], client: Any) -> None:
+    """기간(N시간 M분 동안 또는 요일/시/분/초)과 주기(H시간 M분)를 직접 입력하는 모달"""
+    trigger_id = body.get("trigger_id")
+    channel_id = (body.get("channel") or {}).get("id") or ""
+    message_ts = (body.get("message") or {}).get("ts") or ""
+    if not trigger_id:
+        return
+
+    with _PICKER_LOCK:
+        session = ACTIVE_RSS_PICKERS.get(channel_id)
+        if not session or session.get("ts") != message_ts:
+            return
+        period_mode = session.get("period_mode", "duration")
+        dh, dm = _get_duration_hm(session)
+        wd, uh, um, us = _get_until_wd_hms(session)
+        ih, im = _get_interval_hm(session)
+
+    if period_mode == "duration":
+        initial_period = _format_hm_label(dh, dm)
+        period_label = "지속 기간 입력 (예: 1시간 30분, 45분, 2시간)"
+    else:
+        w_prefix = f"{WEEKDAY_NAMES_KR[wd]} " if wd is not None else ""
+        initial_period = f"{w_prefix}{uh:02d}시 {um:02d}분 {us:02d}초"
+        period_label = "종료 시각/요일 입력 (예: 금요일 18시 30분 00초, 16시 30분)"
+
+    _call_slack_api(
+        client,
+        "views.open",
+        {
+            "trigger_id": trigger_id,
+            "view": {
+                "type": "modal",
+                "callback_id": SCHEDULE_MODAL_CALLBACK_ID,
+                "private_metadata": json.dumps(
+                    {"channel_id": channel_id, "message_ts": message_ts},
+                    ensure_ascii=False,
+                ),
+                "title": {"type": "plain_text", "text": "기간 및 주기 직접 입력"},
+                "submit": {"type": "plain_text", "text": "적용"},
+                "close": {"type": "plain_text", "text": "취소"},
+                "blocks": [
+                    {
+                        "type": "input",
+                        "block_id": "rss_picker_period_input_block",
+                        "label": {"type": "plain_text", "text": period_label},
+                        "element": {
+                            "type": "plain_text_input",
+                            "action_id": "rss_picker_period_input",
+                            "initial_value": initial_period,
+                            "placeholder": {
+                                "type": "plain_text",
+                                "text": "예: 1시간 30분 또는 금요일 18시 30분 00초",
+                            },
+                        },
+                    },
+                    {
+                        "type": "input",
+                        "block_id": "rss_picker_interval_input_block",
+                        "label": {
+                            "type": "plain_text",
+                            "text": "반복 주기 (예: 1시간 30분, 10분, 2시간)",
+                        },
+                        "element": {
+                            "type": "plain_text_input",
+                            "action_id": "rss_picker_interval_input",
+                            "initial_value": _format_hm_label(ih, im),
+                            "placeholder": {
+                                "type": "plain_text",
+                                "text": "예: 5분 또는 1시간 15분",
+                            },
+                        },
+                    },
+                ],
+            },
+        },
+    )
+
+
+def handle_rss_picker_schedule_modal_submit(
+    body: Dict[str, Any], client: Any
+) -> Dict[str, Any]:
+    try:
+        view = body.get("view") or {}
+        meta_raw = view.get("private_metadata") or "{}"
+        try:
+            meta = json.loads(meta_raw)
+        except Exception:
+            meta = {}
+
+        channel_id = str(meta.get("channel_id") or "")
+        message_ts = str(meta.get("message_ts") or "")
+        state_values = (view.get("state") or {}).get("values") or {}
+
+        raw_period = (
+            (
+                (state_values.get("rss_picker_period_input_block") or {})
+                .get("rss_picker_period_input")
+                or {}
+            ).get("value")
+            or ""
+        ).strip()
+        raw_interval = (
+            (
+                (state_values.get("rss_picker_interval_input_block") or {})
+                .get("rss_picker_interval_input")
+                or {}
+            ).get("value")
+            or ""
+        ).strip()
+
+        parsed_interval = _parse_duration_hm_input(raw_interval)
+        if parsed_interval is None:
+            return {
+                "response_action": "errors",
+                "errors": {
+                    "rss_picker_interval_input_block": (
+                        "반복 주기를 입력해 주세요. (예: 5분, 1시간 30분, 2시간)"
+                    )
+                },
+            }
+
+        with _PICKER_LOCK:
+            session = ACTIVE_RSS_PICKERS.get(channel_id)
+            if not session or session.get("ts") != message_ts:
+                return {}
+
+            period_mode = session.get("period_mode", "duration")
+            if period_mode == "duration":
+                dur_hm = _parse_duration_hm_input(raw_period)
+                if dur_hm is None:
+                    return {
+                        "response_action": "errors",
+                        "errors": {
+                            "rss_picker_period_input_block": (
+                                "지속 기간을 입력해 주세요. (예: 1시간 30분, 30분, 2시간)"
+                            )
+                        },
+                    }
+                session["duration_hours"], session["duration_minutes"] = dur_hm
+            else:
+                until_info = _parse_until_target_input(raw_period)
+                if until_info is None:
+                    return {
+                        "response_action": "errors",
+                        "errors": {
+                            "rss_picker_period_input_block": (
+                                "종료 시각 또는 요일/시/분/초를 입력해 주세요. (예: 금요일 18시 30분 00초)"
+                            )
+                        },
+                    }
+                session["until_weekday"] = until_info["until_weekday"]
+                session["until_hour"] = until_info["until_hour"]
+                session["until_minute"] = until_info["until_minute"]
+                session["until_second"] = until_info["until_second"]
+
+            session["interval_hours"], session["interval_minutes"] = parsed_interval
+            session["run_mode"] = "schedule"
+            blocks = build_rss_picker_blocks(session)
+
+        try:
+            client.chat_update(
+                channel=channel_id,
+                ts=message_ts,
+                text="RSS 수동 수집 대상을 선택해 주세요.",
+                blocks=blocks,
+            )
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    return {}
 
 
 def handle_rss_picker_limit_modal_submit(
@@ -552,6 +1237,17 @@ def open_rss_picker(
         "limit": normalized_limit,
         "limit_input_mode": "button",  # "button" | "direct"
         "storage_mode": storage_mode,
+        "run_mode": "once",  # "once" | "schedule"
+        "period_mode": "duration",  # "duration" | "until"
+        "sched_input_mode": "button",  # "button" | "direct"
+        "duration_hours": 0,
+        "duration_minutes": 10,
+        "until_weekday": None,
+        "until_hour": 18,
+        "until_minute": 0,
+        "until_second": 0,
+        "interval_hours": DEFAULT_INTERVAL_HOURS,
+        "interval_minutes": DEFAULT_INTERVAL_MINUTES,
     }
     blocks = build_rss_picker_blocks(session)
     resp = client.chat_postMessage(
@@ -568,7 +1264,7 @@ def handle_rss_picker_action(
     action_id: str,
     body: Dict[str, Any],
     client: Any,
-    on_submit_collect: Callable[[str, str, List[str], Optional[int], Optional[str]], None],
+    on_submit_collect: Callable[..., None],
 ) -> None:
     channel_id = (body.get("channel") or {}).get("id") or ""
     message_ts = (body.get("message") or {}).get("ts") or ""
@@ -623,15 +1319,28 @@ def handle_rss_picker_action(
             mode = session["mode"]
             limit = _normalize_limit(session.get("limit"))
             storage_mode = session.get("storage_mode")
+            run_mode = session.get("run_mode", "once")
+            ih, im = _get_interval_hm(session)
+            interval_sec = _get_interval_seconds(session)
+            interval_label = _format_hm_label(ih, im, "마다")
+            period_mode = session.get("period_mode", "duration")
+            period_summary = _format_period_summary(session)
+            deadline = _resolve_target_deadline(session)
+
             if selected:
                 ACTIVE_RSS_PICKERS.pop(channel_id, None)
                 summary = ", ".join(f"`{x}`" for x in selected)
                 limit_text = "최대(전체)" if limit is None else f"{limit}개"
+                sched_suffix = (
+                    f" / 스케줄: `{period_summary}`, `{interval_label}`"
+                    if run_mode == "schedule"
+                    else " / 방식: `단발 수집`"
+                )
                 try:
                     client.chat_update(
                         channel=channel_id,
                         ts=message_ts,
-                        text=f"RSS 선택 완료: {summary} ({limit_text})",
+                        text=f"RSS 선택 완료: {summary} ({limit_text}){sched_suffix}",
                         blocks=[
                             {
                                 "type": "section",
@@ -639,7 +1348,7 @@ def handle_rss_picker_action(
                                     "type": "mrkdwn",
                                     "text": (
                                         f"*RSS 수동 선택 완료* — 대상: [{summary}]"
-                                        f" / 수집량: `{limit_text}`"
+                                        f" / 수집량: `{limit_text}`{sched_suffix}"
                                     ),
                                 },
                             }
@@ -647,7 +1356,31 @@ def handle_rss_picker_action(
                     )
                 except Exception:
                     pass
-                on_submit_collect(channel_id, mode, selected, limit, storage_mode)
+
+                schedule_cfg: Optional[Dict[str, Any]] = None
+                if run_mode == "schedule":
+                    schedule_cfg = {
+                        "enabled": True,
+                        "period_mode": period_mode,
+                        "period_summary": period_summary,
+                        "interval_hours": ih,
+                        "interval_minutes": im,
+                        "interval_seconds": interval_sec,
+                        "deadline": deadline,
+                        "deadline_iso": deadline.isoformat(timespec="seconds"),
+                    }
+
+                try:
+                    on_submit_collect(
+                        channel_id,
+                        mode,
+                        selected,
+                        limit,
+                        storage_mode,
+                        schedule_cfg,
+                    )
+                except TypeError:
+                    on_submit_collect(channel_id, mode, selected, limit, storage_mode)
                 return
 
         elif action_id in ("rss_picker_limit_mode_prev", "rss_picker_limit_mode_next"):
@@ -666,6 +1399,105 @@ def handle_rss_picker_action(
             cur = _safe_parse_int(session.get("limit"), default=DEFAULT_RSS_LIMIT)
             base = DEFAULT_RSS_LIMIT if cur is None else cur
             session["limit"] = min(MAX_RSS_LIMIT, base + 1)
+
+        elif action_id in ("rss_picker_run_mode_prev", "rss_picker_run_mode_next"):
+            session["run_mode"] = (
+                "schedule" if session.get("run_mode", "once") == "once" else "once"
+            )
+
+        elif action_id in ("rss_picker_period_mode_prev", "rss_picker_period_mode_next"):
+            session["period_mode"] = (
+                "until" if session.get("period_mode", "duration") == "duration" else "duration"
+            )
+
+        elif action_id == "rss_picker_sched_input_toggle":
+            cur_s = session.get("sched_input_mode", "button")
+            session["sched_input_mode"] = "direct" if cur_s == "button" else "button"
+
+        # --- 독립 기간(N시간 M분 동안) 제어 ---
+        elif action_id == "rss_picker_dur_hour_prev":
+            dh, _ = _get_duration_hm(session)
+            session["duration_hours"] = (dh - 1) % 73
+
+        elif action_id == "rss_picker_dur_hour_next":
+            dh, _ = _get_duration_hm(session)
+            session["duration_hours"] = (dh + 1) % 73
+
+        elif action_id == "rss_picker_dur_min_dec":
+            dh, dm = _get_duration_hm(session)
+            next_m = (dm - 1) % 60
+            if dh == 0 and next_m == 0:
+                next_m = 59
+            session["duration_minutes"] = next_m
+
+        elif action_id == "rss_picker_dur_min_inc":
+            dh, dm = _get_duration_hm(session)
+            next_m = (dm + 1) % 60
+            if dh == 0 and next_m == 0:
+                next_m = 1
+            session["duration_minutes"] = next_m
+
+        # --- 독립 종료 시각/요일(요일, 시, 분, 초) 제어 ---
+        elif action_id in ("rss_picker_until_wd_prev", "rss_picker_until_wd_next"):
+            # None(매일) -> 0(월) -> 1(화) -> 2(수) -> 3(목) -> 4(금) -> 5(토) -> 6(일) -> None
+            cycle: List[Optional[int]] = [None, 0, 1, 2, 3, 4, 5, 6]
+            wd, _, _, _ = _get_until_wd_hms(session)
+            try:
+                idx = cycle.index(wd)
+            except ValueError:
+                idx = 0
+            step = -1 if action_id.endswith("_prev") else 1
+            session["until_weekday"] = cycle[(idx + step) % len(cycle)]
+
+        elif action_id == "rss_picker_until_hour_prev":
+            _, uh, _, _ = _get_until_wd_hms(session)
+            session["until_hour"] = (uh - 1) % 24
+
+        elif action_id == "rss_picker_until_hour_next":
+            _, uh, _, _ = _get_until_wd_hms(session)
+            session["until_hour"] = (uh + 1) % 24
+
+        elif action_id == "rss_picker_until_min_dec":
+            _, _, um, _ = _get_until_wd_hms(session)
+            session["until_minute"] = (um - 1) % 60
+
+        elif action_id == "rss_picker_until_min_inc":
+            _, _, um, _ = _get_until_wd_hms(session)
+            session["until_minute"] = (um + 1) % 60
+
+        elif action_id == "rss_picker_until_sec_dec":
+            _, _, _, us = _get_until_wd_hms(session)
+            session["until_second"] = (us - 1) % 60
+
+        elif action_id == "rss_picker_until_sec_inc":
+            _, _, _, us = _get_until_wd_hms(session)
+            session["until_second"] = (us + 1) % 60
+
+        # --- 독립 주기(시간 + 분) 제어 ---
+        elif action_id == "rss_picker_interval_hour_prev":
+            ih, im = _get_interval_hm(session)
+            next_h = (ih - 1) % 49
+            if next_h == 0 and im == 0:
+                session["interval_minutes"] = 1
+            session["interval_hours"] = next_h
+
+        elif action_id == "rss_picker_interval_hour_next":
+            ih, _ = _get_interval_hm(session)
+            session["interval_hours"] = (ih + 1) % 49
+
+        elif action_id == "rss_picker_interval_dec":
+            ih, im = _get_interval_hm(session)
+            next_m = (im - 1) % 60
+            if ih == 0 and next_m == 0:
+                next_m = 59
+            session["interval_minutes"] = next_m
+
+        elif action_id == "rss_picker_interval_inc":
+            ih, im = _get_interval_hm(session)
+            next_m = (im + 1) % 60
+            if ih == 0 and next_m == 0:
+                next_m = 1
+            session["interval_minutes"] = next_m
 
         blocks = build_rss_picker_blocks(session)
 

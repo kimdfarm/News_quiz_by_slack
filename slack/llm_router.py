@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
-
+from datetime import datetime, timedelta
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_core.prompt_values import PromptValue
 from langchain_core.runnables import Runnable, RunnableConfig
@@ -706,6 +706,61 @@ def _build_candidate_input_specs(
     return specs
 
 
+def _normalize_schedule_args_from_text(
+    user_text: str,
+    parsed: Dict[str, Any],
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """LLM이 추출한 스케줄 인자의 날짜 환각 및 interval/duration/limit 혼동을 보정합니다."""
+    if not isinstance(parsed, dict):
+        return parsed
+
+    tool_name = parsed.get("tool")
+    if tool_name != "start_periodic_rss_schedule":
+        return parsed
+
+    current = now or datetime.now()
+    inputs = parsed.get("inputs")
+    if not isinstance(inputs, dict):
+        inputs = {}
+        parsed["inputs"] = inputs
+
+    # 1. 'N분마다' -> interval_seconds (초 단위)
+    m_interval = re.search(r"(\d+)\s*분\s*마다", user_text)
+    if m_interval:
+        mins = max(1, int(m_interval.group(1)))
+        inputs["interval_seconds"] = str(mins * 60)
+
+    # 2. '오전/오후 H시 M분까지' -> 현재 날짜 기준 until_iso
+    m_until = re.search(
+        r"(오전|오후)?\s*(\d{1,2})\s*시(?:\s*(\d{1,2})\s*분)?\s*까지",
+        user_text,
+    )
+    if m_until:
+        meridiem = m_until.group(1)
+        hour = int(m_until.group(2))
+        minute = int(m_until.group(3)) if m_until.group(3) else 0
+        if meridiem == "오후" and hour < 12:
+            hour += 12
+        elif meridiem == "오전" and hour == 12:
+            hour = 0
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            target = current.replace(
+                hour=hour, minute=minute, second=0, microsecond=0
+            )
+            if target <= current:
+                target += timedelta(days=1)
+            inputs["until_iso"] = target.isoformat(timespec="seconds")
+            inputs.pop("duration_seconds", None)
+
+    # 3. 'N개씩' -> limit
+    m_limit = re.search(r"(\d+)\s*개\s*씩", user_text)
+    if m_limit:
+        inputs["limit"] = int(m_limit.group(1))
+
+    return parsed
+
+
 def choose_mcp_tool(user_text: str, top_k: int = 4) -> Dict[str, Any]:
     embed_backend, top_scored = retrieve_top_tools_by_embedding(
         user_text=user_text,
@@ -720,6 +775,7 @@ def choose_mcp_tool(user_text: str, top_k: int = 4) -> Dict[str, Any]:
         )
         return {"tool": "none"}
 
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     candidate_names = [
         f"{spec.get('tool')}({sim:.3f})" for spec, sim in top_scored
     ]
@@ -728,14 +784,23 @@ def choose_mcp_tool(user_text: str, top_k: int = 4) -> Dict[str, Any]:
     system_prompt = (
         "당신은 사용자 요청의 최종 의도를 파악해 후보 도구 목록 중 가장 알맞은"
         " 도구 1개와 입력 인자를 JSON으로 출력하는 라우터입니다.\n"
+        f"현재 시각(KST): {now_str}\n"
         "판단 규칙:\n"
         "1. 각 후보 도구의 description, examples, inputs 스키마를 비교해 사용자"
         " 의도와 가장 잘 일치하는 도구를 선택하세요.\n"
-        "2. 사용자가 명시한 조건(키워드, 건수, 저장소 모드 등)만 inputs 스키마에"
-        " 맞춰 추출하고, 언급되지 않은 선택 인자는 생략하거나 null로 두세요.\n"
-        "3. 후보 도구 중 사용자 요청과 맞는 기능이 전혀 없거나 단순 잡담/인사이면"
+        "2. 사용자가 명시한 조건(키워드, 건수, 저장소 모드, 주기, 종료 시각 등)만"
+        " inputs 스키마에 맞춰 추출하고, 언급되지 않은 선택 인자는 생략하거나"
+        " null로 두세요.\n"
+        "3. 시간/주기 규칙:\n"
+        "   - 'N분마다' / 'N시간마다'는 반복 간격인 interval_seconds(초 단위)에"
+        " 넣으세요. (예: '7분마다' -> '420')\n"
+        "   - '오후/오전 H시 M분까지'는 반드시 위 '현재 시각(KST)'의 날짜를"
+        " 기준으로 YYYY-MM-DDTHH:MM:SS 형식의 until_iso로 변환하세요"
+        " (지나간 시각이면 다음 날로 계산).\n"
+        "   - 'N개씩'은 수집 개수 제한인 limit에 정수로 넣으세요.\n"
+        "4. 후보 도구 중 사용자 요청과 맞는 기능이 전혀 없거나 단순 잡담/인사이면"
         ' {"tool": "none"}을 출력하세요.\n'
-        "4. 마크다운, 코드블록, 부가 설명 없이 오직 순수 JSON 객체 1개만"
+        "5. 마크다운, 코드블록, 부가 설명 없이 오직 순수 JSON 객체 1개만"
         " 출력하세요.\n\n"
         f"임베딩 검색 상위 후보 도구 목록:\n{json.dumps(candidate_inputs, ensure_ascii=False)}"
     )
@@ -760,6 +825,8 @@ def choose_mcp_tool(user_text: str, top_k: int = 4) -> Dict[str, Any]:
             prefer_local=(attempt == 0),
         )
         parsed = extract_json(raw or "")
+        if isinstance(parsed, dict):
+            parsed = _normalize_schedule_args_from_text(user_text, parsed)
         print(
             f"[DEBUG] text={user_text!r} embed={embed_backend}"
             f" candidates={candidate_names} attempt={attempt+1} -> parsed={parsed}",
@@ -769,7 +836,6 @@ def choose_mcp_tool(user_text: str, top_k: int = 4) -> Dict[str, Any]:
             return parsed
 
     return {"tool": "none"}
-
 
 def resolve_backend_value_with_llm(
     raw_val: Any,
