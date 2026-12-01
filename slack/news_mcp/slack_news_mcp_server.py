@@ -23,7 +23,7 @@ try:
     from mcp.server.fastmcp import FastMCP as _MCPServerClass
 except ModuleNotFoundError:
     from mcp.server.mcpserver import MCPServer as _MCPServerClass
-
+from slack.news_mcp.rss_data_select_picker_ui import open_rss_data_picker
 mcp = _MCPServerClass("slack-news-mcp")
 
 _SLACK_RUNTIME_CTX: ContextVar[Dict[str, Any]] = ContextVar(
@@ -328,6 +328,40 @@ def get_rss_schedule_status() -> str:
     """현재 주기 RSS 수집 스케줄 상태를 조회합니다."""
     return json.dumps(get_schedule_status(), ensure_ascii=False, default=str)
 
+@mcp.tool()
+def open_stored_news_picker_for_slack_tool(
+    channel: Optional[str] = None,
+    keyword: Optional[str] = None,
+    category: Optional[str] = None,
+    source: Optional[str] = None,
+    days: Optional[int] = None,
+    storage_backend: Optional[str] = None,
+    sqlite_path: Optional[str] = None,
+    client: Any = None,
+) -> Dict[str, Any]:
+    """저장된 뉴스(SQLite/PostgreSQL)를 최신순으로 조회·필터링·선택할 수 있는 Slack UI를 엽니다."""
+    ctx = _SLACK_RUNTIME_CTX.get() or {}
+    target_channel = channel or ctx.get("channel_id") or ""
+    target_client = client if client is not None else ctx.get("client")
+
+    if not target_channel:
+        return {"status": "error", "message": "channel 값이 없습니다."}
+
+    open_rss_data_picker(
+        channel_id=target_channel,
+        client=target_client,
+        keyword=keyword,
+        category=category,
+        source=source,
+        days=days,
+        storage_backend=storage_backend,
+        sqlite_path=sqlite_path,
+    )
+    return {
+        "status": "ok",
+        "opened_picker": True,
+        "channel": target_channel,
+    }
 
 if __name__ == "__main__":
     mcp.run()

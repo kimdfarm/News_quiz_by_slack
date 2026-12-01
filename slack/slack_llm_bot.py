@@ -43,8 +43,15 @@ from slack.news_mcp.schedule_worker import (
 from slack.news_mcp.slack_news_mcp_server import (
     collect_rss_for_slack_tool,
     collect_selected_rss_for_slack,
+    open_stored_news_picker_for_slack_tool,
     reset_slack_runtime_context,
     set_slack_runtime_context,
+)
+from slack.news_mcp.rss_data_select_picker_ui import (
+    FILTER_MODAL_CALLBACK_ID,
+    handle_rss_data_picker_action,
+    handle_rss_data_search_modal_submit,
+    open_rss_data_search_modal,
 )
 from slack.quiz_handler import (
     handle_quiz_db_manage,
@@ -374,6 +381,8 @@ def handle_mention(event, say, client):
         threading.Thread(target=_start_schedule_bg, daemon=True).start()
         return
 
+
+
     if _try_handle_schedule_tool(
         tool,
         chosen,
@@ -469,6 +478,30 @@ def handle_mention(event, say, client):
             mcp_tools=mcp_tools,
         )
         return
+
+    if tool == "query_stored_news":
+        token = set_slack_runtime_context(
+            channel_id=channel_id,
+            client=client,
+            say=say,
+            thread_ts=event.get("thread_ts"),
+            mcp_tools=mcp_tools,
+        )
+        try:
+            open_stored_news_picker_for_slack_tool(
+                channel=channel_id,
+                keyword=args.get("keyword"),
+                category=args.get("category"),
+                source=args.get("source"),
+                days=args.get("days"),
+                storage_backend=args.get("storage_backend") or args.get("target_backend"),
+                sqlite_path=args.get("sqlite_path"),
+                client=client,
+            )
+        finally:
+            reset_slack_runtime_context(token)
+        return
+
 
     handle_storage_action(
         tool=tool,
@@ -621,6 +654,30 @@ def handle_rss_picker_actions(ack, body, client):
         on_submit_collect=_on_submit,
     )
 
+@app.action("rss_data_open_search_modal")
+def handle_rss_data_search_modal_open_action(ack, body, client):
+    ack()
+    open_rss_data_search_modal(body=body, client=client)
+
+
+@app.view(FILTER_MODAL_CALLBACK_ID)
+def handle_rss_data_search_modal_view(ack, body, client):
+    result = handle_rss_data_search_modal_submit(body=body, client=client)
+    if result:
+        ack(**result)
+    else:
+        ack()
+
+
+@app.action(re.compile(r"^rss_data_"))
+def handle_rss_data_picker_actions(ack, body, client):
+    ack()
+    action_id = ((body.get("actions") or [{}])[0]).get("action_id") or ""
+    handle_rss_data_picker_action(
+        action_id=action_id,
+        body=body,
+        client=client,
+    )
 
 if __name__ == "__main__":
     current_backend = get_active_storage_backend()
