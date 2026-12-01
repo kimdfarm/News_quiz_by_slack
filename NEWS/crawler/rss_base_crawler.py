@@ -607,6 +607,7 @@ def crawl_and_save_rss(
     limit: Optional[int] = None,
     storage_mode: Optional[str] = None,
     sqlite_path: str = DEFAULT_SQLITE_PATH,
+    on_item_progress: Optional[Callable[[int, int, int, str], None]] = None,
 ) -> Dict[str, Any]:
     """RSS URL들을 수집·분석해 저장하고 수집 상세 결과를 dict로 반환합니다."""
     mode = _resolve_storage_mode(storage_mode)
@@ -643,6 +644,9 @@ def crawl_and_save_rss(
         seen_in_feed = set()
 
         for idx, item in enumerate(items, start=1):
+            if on_item_progress:
+                on_item_progress(idx, len(items), saved_count, item.get("title") or "")
+
             link = (item.get("link") or "").strip()
             if link and (link in existing_urls or link in seen_in_feed):
                 skipped_count += 1
@@ -688,6 +692,8 @@ def crawl_and_save_rss(
                     article_data, mode=mode, sqlite_path=sqlite_path
                 )
                 saved_count += 1
+                if on_item_progress:
+                    on_item_progress(idx, len(items), saved_count, article_data["title"])
                 saved_articles.append({
                     "title": article_data["title"],
                     "url": article_data["url"],
@@ -728,6 +734,7 @@ def crawl_multiple_rss_sources(
     storage_mode: Optional[str] = None,
     sqlite_path: str = DEFAULT_SQLITE_PATH,
     on_progress: Optional[Callable[[str], None]] = None,
+    on_item_progress: Optional[Callable[[int, str, str, int, int, int], None]] = None,
 ) -> Dict[str, Any]:
     grand_total = 0
     total_skipped = 0
@@ -749,6 +756,10 @@ def crawl_multiple_rss_sources(
         )
         effective_mode = cfg.get("storage_mode") or storage_mode
         effective_sqlite = cfg.get("sqlite_path") or sqlite_path
+        def _item_cb(item_idx: int, item_total: int, source_saved: int, title: str) -> None:
+            if on_item_progress:
+                on_item_progress(idx, source_name, category, item_idx, item_total, source_saved)
+
         res = crawl_and_save_rss(
             rss_urls=cfg["rss_urls"],
             category=category,
@@ -756,6 +767,7 @@ def crawl_multiple_rss_sources(
             limit=effective_limit,
             storage_mode=effective_mode,
             sqlite_path=effective_sqlite,
+            on_item_progress=_item_cb,
         )
         grand_total += int(res.get("saved_count") or 0)
         total_skipped += int(res.get("skipped_count") or 0)

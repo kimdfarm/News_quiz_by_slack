@@ -21,6 +21,13 @@ from NEWS.crawler.plan_sources_from_request import (
     plan_sources_from_request,
 )
 from NEWS.crawler.rss_sources import load_press_rss_map
+from NEWS.crawler.schedule import (
+    ensure_schedule_plan,
+    get_core_rss_schedule_status,
+    plan_rss_schedule as _core_plan_rss_schedule,
+    start_core_rss_schedule,
+    stop_core_rss_schedule,
+)
 from NEWS.crawler.server_reader import load_issues_with_perspectives
 from NEWS.router.tool_rag_router import retrieve_top_tools
 
@@ -411,6 +418,78 @@ def route_news_tools_tool(
         "count": len(candidates),
         "tools": candidates,
     }
+
+
+@mcp.tool()
+def plan_rss_schedule(
+    user_request: str,
+    interval_seconds: Optional[float] = None,
+    until_iso: Optional[str] = None,
+    duration_seconds: Optional[float] = None,
+    request_text: Optional[str] = None,
+    limit: Optional[int] = None,
+) -> Dict[str, Any]:
+    """실제 실행 없이 주기 RSS 수집 스케줄 계획(시작/종료 시각, 텀, 정제된 요청)을 dict로 반환합니다."""
+    plan = _core_plan_rss_schedule(
+        user_request=user_request,
+        interval_seconds=interval_seconds,
+        until_iso=until_iso,
+        duration_seconds=duration_seconds,
+        request_text=request_text,
+        limit=limit,
+    )
+    return {
+        "status": "ok",
+        "plan": {
+            "started_at": plan["started_at_iso"],
+            "deadline": plan["deadline_iso"],
+            "interval_sec": plan["interval_sec"],
+            "interval_text": plan["interval_text"],
+            "request_text": plan["request_text"],
+        },
+    }
+
+
+@mcp.tool()
+def start_rss_schedule(
+    user_request: str,
+    interval_seconds: Optional[float] = None,
+    until_iso: Optional[str] = None,
+    duration_seconds: Optional[float] = None,
+    request_text: Optional[str] = None,
+    limit: Optional[int] = None,
+    storage_mode: Optional[str] = None,
+    sqlite_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """독립 스케줄 엔진(`NEWS.crawler.schedule`)으로 즉석 plan을 생성하고 주기 수집을 시작합니다."""
+    plan = ensure_schedule_plan(
+        plan=None,
+        user_request=user_request,
+        chosen={
+            "interval_seconds": interval_seconds,
+            "until_iso": until_iso,
+            "duration_seconds": duration_seconds,
+            "request_text": request_text,
+            "limit": limit,
+        },
+    )
+    return start_core_rss_schedule(
+        plan=plan,
+        storage_mode=storage_mode,
+        sqlite_path=sqlite_path,
+    )
+
+
+@mcp.tool()
+def stop_rss_schedule() -> Dict[str, Any]:
+    """현재 실행 중인 주기 RSS 수집 스케줄을 중단합니다."""
+    return stop_core_rss_schedule()
+
+
+@mcp.tool()
+def get_rss_schedule_status() -> Dict[str, Any]:
+    """현재 주기 RSS 수집 스케줄 상태와 누적/회수 통계를 반환합니다."""
+    return get_core_rss_schedule_status()
 
 
 if __name__ == "__main__":

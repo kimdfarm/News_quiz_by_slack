@@ -235,6 +235,81 @@ MCP_TOOL_REGISTRY: List[Dict[str, Any]] = [
             "storage_backend": "sqlite | postgres | null",
         },
     },
+    {
+        "tool": "plan_rss_schedule",
+        "group": "schedule",
+        "intent_tags": ["계획", "미리보기", "예정", "일정"],
+        "tags": ["스케줄", "주기", "반복", "마다", "까지", "동안", "rss", "수집"],
+        "description": (
+            "실행 전 주기 RSS 수집 스케줄 계획(시작/종료 시각, 반복 간격, 정제된 수집 요청)만 생성·확인한다."
+        ),
+        "examples": [
+            "내일 오후 6시까지 30분마다 IT 뉴스 수집 스케줄 계획만 짜줘",
+            "1시간 동안 10분마다 경제 기사 모으는 일정 미리 보여줘",
+        ],
+        "schema": {
+            "tool": "plan_rss_schedule",
+            "user_request": "문자열",
+            "interval_seconds": "숫자 | null",
+            "until_iso": "문자열 | null",
+            "duration_seconds": "숫자 | null",
+            "request_text": "문자열 | null",
+            "limit": "정수 | null",
+        },
+    },
+    {
+        "tool": "start_rss_schedule",
+        "group": "schedule",
+        "intent_tags": ["스케줄", "주기", "반복", "마다", "동안", "까지"],
+        "tags": ["rss", "수집", "크롤링", "분마다", "시간마다", "초마다", "언론사", "분야"],
+        "description": (
+            "지정한 주기(간격)와 종료 시각/기간 동안 언론사·분야별 RSS 뉴스를 반복 수집하는 스케줄을 시작한다."
+        ),
+        "examples": [
+            "오후 8시 30분까지 IT 관련 언론사들 5개씩 7분마다 해줘",
+            "30분 동안 5분마다 경제 뉴스 3개씩 수집해줘",
+            "밤 10시까지 15분마다 IT/과학 뉴스 크롤링 시작해줘",
+        ],
+        "schema": {
+            "tool": "start_rss_schedule",
+            "user_request": "문자열",
+            "interval_seconds": "숫자 | null",
+            "until_iso": "문자열 | null",
+            "duration_seconds": "숫자 | null",
+            "request_text": "문자열 | null",
+            "limit": "정수 | null",
+            "storage_mode": "sqlite | postgres | null",
+        },
+    },
+    {
+        "tool": "stop_rss_schedule",
+        "group": "schedule",
+        "intent_tags": ["중단", "멈춰", "정지", "취소", "꺼줘", "!stop"],
+        "tags": ["스케줄", "주기", "반복", "수집", "크롤링", "rss"],
+        "description": (
+            "현재 실행 중인 주기 RSS 수집 스케줄을 즉시 중단한다."
+        ),
+        "examples": [
+            "주기 수집 중단해줘",
+            "스케줄 멈춰줘",
+            "!stop",
+        ],
+        "schema": {"tool": "stop_rss_schedule"},
+    },
+    {
+        "tool": "get_rss_schedule_status",
+        "group": "schedule",
+        "intent_tags": ["상태", "현황", "진행", "남은", "회차"],
+        "tags": ["스케줄", "주기", "반복", "수집", "rss"],
+        "description": (
+            "현재 실행 중인 주기 RSS 수집 스케줄의 진행 상태, 회차, 누적 저장 건수, 다음 실행 시각을 조회한다."
+        ),
+        "examples": [
+            "현재 스케줄 상태 알려줘",
+            "주기 수집 얼마나 진행됐어?",
+        ],
+        "schema": {"tool": "get_rss_schedule_status"},
+    },
 ]
 
 GROUP_HINTS: Dict[str, Set[str]] = {

@@ -194,14 +194,23 @@ def _trip_groq_cooldown(reason: str = "") -> None:
 
 
 def _is_rate_limit_error(err: Exception) -> bool:
-    msg = str(err).lower()
-    return (
-        "429" in msg
-        or "rate_limit" in msg
-        or "rate limit" in msg
-        or "tokens per minute" in msg
-        or "too many requests" in msg
+    msg = f"{type(err).__name__} {err}".lower()
+    keywords = (
+        "429",
+        "rate_limit",
+        "rate limit",
+        "ratelimit",
+        "tokens per minute",
+        "tokens per min",
+        "tpm",
+        "token limit",
+        "quota",
+        "insufficient_quota",
+        "exceeded",
+        "resource_exhausted",
+        "too many requests",
     )
+    return any(k in msg for k in keywords)
 
 
 def _is_ollama_model_available(
@@ -254,52 +263,49 @@ def invoke_llm_with_meta(
     )
 
     def _run_groq() -> Tuple[Optional[str], Optional[str]]:
-        if not groq_api_key:
-            return None, None
-        if _is_groq_in_cooldown():
-            remain = max(0.0, _GROQ_COOLDOWN_UNTIL - time.monotonic())
-            print(
-                f"[i] Groq 쿨다운 중({remain:.0f}초 남음) -> Groq 호출 생략",
-                file=sys.stderr,
-            )
-            return None, None
-
-        hit_rate_limit = False
-        for idx, model_name in enumerate(groq_models):
-            if _is_excluded_model(model_name):
-                continue
-            if idx > 0 and step_delay > 0:
-                time.sleep(step_delay)
-            try:
-                llm = ChatGroq(
-                    model=model_name,
-                    api_key=groq_api_key,
-                    temperature=temperature,
-                    max_tokens=safe_max_tokens,
-                    max_retries=0,
-                )
-                resp = llm.invoke(messages)
-                content = (
-                    resp.content
-                    if isinstance(resp.content, str)
-                    else str(resp.content)
-                ).strip()
-                if content:
-                    label = f"groq:{model_name}"
-                    _LAST_USED_MODEL = label
-                    return content, label
-            except Exception as e:
+            if not groq_api_key:
+                return None, None
+            if _is_groq_in_cooldown():
+                remain = max(0.0, _GROQ_COOLDOWN_UNTIL - time.monotonic())
                 print(
-                    f"[!] Groq({model_name}) 호출 실패: {e}",
+                    f"[i] Groq 쿨다운 중({remain:.0f}초 남음) -> Groq 호출 생략",
                     file=sys.stderr,
                 )
-                if _is_rate_limit_error(e):
-                    hit_rate_limit = True
+                return None, None
 
-        if hit_rate_limit:
-            _trip_groq_cooldown("429/rate_limit")
-        return None, None
+            for idx, model_name in enumerate(groq_models):
+                if _is_excluded_model(model_name):
+                    continue
+                if idx > 0 and step_delay > 0:
+                    time.sleep(step_delay)
+                try:
+                    llm = ChatGroq(
+                        model=model_name,
+                        api_key=groq_api_key,
+                        temperature=temperature,
+                        max_tokens=safe_max_tokens,
+                        max_retries=0,
+                    )
+                    resp = llm.invoke(messages)
+                    content = (
+                        resp.content
+                        if isinstance(resp.content, str)
+                        else str(resp.content)
+                    ).strip()
+                    if content:
+                        label = f"groq:{model_name}"
+                        _LAST_USED_MODEL = label
+                        return content, label
+                except Exception as e:
+                    print(
+                        f"[!] Groq({model_name}) 호출 실패: {e}",
+                        file=sys.stderr,
+                    )
+                    if _is_rate_limit_error(e):
+                        _trip_groq_cooldown(f"429/rate_limit on {model_name}")
+                        return None, None
 
+            return None, None
     def _run_ollama() -> Tuple[Optional[str], Optional[str]]:
         if not ollama_enabled:
             return None, None
@@ -342,7 +348,15 @@ def invoke_llm_with_meta(
     text, label = _run_groq()
     if text is not None:
         return text, label
+    if _is_groq_in_cooldown():
+        print(
+            "[i] Groq 429/토큰 제한 감지 -> 다음 Groq 모델 대신 로컬(Ollama)로 즉시 처리합니다.",
+            file=sys.stderr,
+        )
     return _run_ollama()
+
+
+
 
 
 def invoke_llm_with_fallback(
