@@ -328,7 +328,7 @@ def _generate_passage_fitting_title_with_llm(
         messages=[HumanMessage(content=prompt)],
         temperature=0.4,
         max_tokens=3200,
-        prefer_local=True,
+        prefer_local=None,
     )
     title_text = re.sub(r'^[\s"\'`]+|[\s"\'`]+$', "", (raw or "").strip())
     title_text = re.sub(r"\s+", " ", title_text)
@@ -1001,7 +1001,7 @@ def _detect_regeneration_request(
             [HumanMessage(content=prompt)],
             temperature=0.0,
             max_tokens=3200,
-            prefer_local=True,
+            prefer_local=None,
         )
         or ""
     )
@@ -1516,7 +1516,7 @@ def _resolve_db_intent_and_topic_with_llm(
             messages=[HumanMessage(content=prompt)],
             temperature=0.0,
             max_tokens=3200,
-            prefer_local=True,
+            prefer_local=None,
         )
         parsed = extract_json(raw_llm or "") or {}
         llm_intent = str(parsed.get("intent") or "").strip().lower()

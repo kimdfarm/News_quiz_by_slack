@@ -80,7 +80,7 @@ class SlackTwoMessageProgressReporter:
     def on_progress_event(self, event: str) -> None:
         """
         기대 포맷:
-        "step=1|total=5|source=연합/경제|category=경제|saved_so_far=3"
+        "step=1|total=5|source=연합/경제|category=경제|saved_so_far=3|rss_retrieved=3|item_idx=2|item_total=5"
         """
         if not self.progress_ts:
             self.progress_ts = self._post_message(f"RSS 수집 진행 중... (`{event}`)")
@@ -99,16 +99,24 @@ class SlackTwoMessageProgressReporter:
             source = parts.get("source", "")
             category = parts.get("category", "")
             saved_so_far = parts.get("saved_so_far", "0")
+            rss_retrieved = parts.get("rss_retrieved", saved_so_far)
+            item_idx = parts.get("item_idx")
+            item_total = parts.get("item_total")
+
             cat_label = f" `[{category}]`" if category else ""
+            item_part = (
+                f" · RSS `({item_idx}/{item_total})`"
+                if item_idx and item_total
+                else ""
+            )
             text = (
-                f"RSS 수집 중... (`{step}/{total}개`) — "
-                f"현재 언론사: `{source}`{cat_label} (누적 저장: `{saved_so_far}건`)"
+                f"RSS 수집 중... — 언론 `({step}/{total})`{item_part} "
+                f"`{source}`{cat_label} (누적 저장: `{saved_so_far}건` · RSS 총 회수: `{rss_retrieved}회`)"
             )
         else:
             text = f"RSS 수집 중... — `{event}`"
 
         self._update_message(self.progress_ts, text)
-
     def finish(self, result: Dict[str, Any]) -> None:
         total_saved = int(result.get("processed_total") or 0)
         skipped_total = int(result.get("skipped_total") or 0)
@@ -136,15 +144,43 @@ class SlackTwoMessageProgressReporter:
 def make_slack_progress_callback(
     reporter: SlackTwoMessageProgressReporter,
     state_holder: Dict[str, int],
-) -> Callable[[str], None]:
+) -> Callable[..., None]:
     """
-    crawl_multiple_rss_sources의 on_progress 콜백 문자열
-    (예: '연합/경제/경제 수집 중 (1/5)')을 파싱해 단일 진행 메시지를 갱신합니다.
+    언론 단계 문자열 또는 (src_idx, source_name, category, item_idx, item_total, source_saved)
+    항목 진행 콜백을 받아 단일 진행 메시지를 갱신합니다.
     """
 
-    def _cb(msg: str) -> None:
+    def _cb(
+        msg_or_src_idx: Any,
+        source_name: Optional[str] = None,
+        category: Optional[str] = None,
+        item_idx: Optional[int] = None,
+        item_total: Optional[int] = None,
+        source_saved: Optional[int] = None,
+    ) -> None:
+        if source_name is not None:
+            step = int(msg_or_src_idx)
+            total = int(state_holder.get("total") or 1)
+            prev_saved = state_holder.get("_last_src_saved", {}).get(step, 0)
+            cur_saved = int(source_saved or 0)
+            delta = max(0, cur_saved - prev_saved)
+            if delta > 0:
+                state_holder.setdefault("_last_src_saved", {})[step] = cur_saved
+                state_holder["saved_so_far"] = int(state_holder.get("saved_so_far") or 0) + delta
+                state_holder["rss_retrieved"] = int(state_holder.get("rss_retrieved") or 0) + delta
+
+            state_holder["step"] = step
+            reporter.on_progress_event(
+                f"step={step}|total={total}|source={source_name}|category={category or ''}"
+                f"|saved_so_far={state_holder.get('saved_so_far', 0)}"
+                f"|rss_retrieved={state_holder.get('rss_retrieved', 0)}"
+                f"|item_idx={item_idx or 0}|item_total={item_total or 0}"
+            )
+            return
+
+        msg = str(msg_or_src_idx or "")
         m = re.search(
-            r"^(.*?)\s+수집 중\s*\((\d+)/(\d+)\)$", (msg or "").strip()
+            r"^(.*?)\s+수집 중\s*\((\d+)/(\d+)\)$", msg.strip()
         )
         if m:
             label = m.group(1).strip()
@@ -152,17 +188,22 @@ def make_slack_progress_callback(
             total = int(m.group(3))
             parts = label.split("/")
             if len(parts) >= 2:
-                category = parts[-1]
-                source = "/".join(parts[:-1])
+                cat = parts[-1]
+                src = "/".join(parts[:-1])
             else:
-                source = label
-                category = ""
+                src = label
+                cat = ""
             state_holder["step"] = step
             state_holder["total"] = total
             reporter.on_progress_event(
-                f"step={step}|total={total}|source={source}|category={category}|saved_so_far={state_holder.get('saved_so_far', 0)}"
+                f"step={step}|total={total}|source={src}|category={cat}"
+                f"|saved_so_far={state_holder.get('saved_so_far', 0)}"
+                f"|rss_retrieved={state_holder.get('rss_retrieved', 0)}"
             )
         else:
             reporter.on_progress_event(msg)
 
     return _cb
+
+
+

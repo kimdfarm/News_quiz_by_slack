@@ -1,6 +1,5 @@
 from datetime import datetime
 import importlib.util
-import json
 import os
 import re
 import sys
@@ -10,8 +9,6 @@ from typing import Any, Dict, Optional
 from dotenv import load_dotenv
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
-
-from NEWS.core.schedule_planner import parse_schedule_plan
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _BASE_DIR = os.path.dirname(_THIS_DIR)
@@ -23,6 +20,7 @@ for _p in (_BASE_DIR, _THIS_DIR, _MCP_DIR):
 
 from NEWS.core.storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_backend
 from NEWS.crawler.plan_sources_from_request import get_rss_crawling_guide, parse_help_topic
+from NEWS.crawler.schedule import ensure_schedule_plan
 from NEWS.crawler.sqlite_store import init_sqlite_db
 from slack.llm_router import choose_mcp_tool, unwrap_tool_args
 from slack.news_mcp.rss_picker_ui import (
@@ -33,7 +31,6 @@ from slack.news_mcp.rss_picker_ui import (
     handle_rss_picker_limit_modal_submit,
     handle_rss_picker_schedule_modal_submit,
     open_rss_picker,
-    open_rss_picker_for_slack_tool,
     open_rss_picker_limit_modal,
     open_rss_picker_schedule_modal,
 )
@@ -48,8 +45,6 @@ from slack.news_mcp.slack_news_mcp_server import (
     collect_selected_rss_for_slack,
     reset_slack_runtime_context,
     set_slack_runtime_context,
-    start_periodic_rss_schedule,
-    stop_periodic_rss_schedule,
 )
 from slack.quiz_handler import (
     handle_quiz_db_manage,
@@ -83,9 +78,10 @@ _spec.loader.exec_module(mcp_tools)
 
 app = App(token=os.environ.get("SLACK_BOT_TOKEN"))
 
-_SCHEDULE_START_TOOLS = {"schedule_rss_collection", "start_periodic_rss_schedule"}
-_SCHEDULE_STOP_TOOLS = {"stop_rss_schedule", "stop_periodic_rss_schedule"}
-_SCHEDULE_STATUS_TOOLS = {"get_rss_schedule_status", "get_periodic_rss_schedule_status"}
+_SCHEDULE_PLAN_TOOLS = {"plan_rss_schedule"}
+_SCHEDULE_START_TOOLS = {"start_rss_schedule"}
+_SCHEDULE_STOP_TOOLS = {"stop_rss_schedule"}
+_SCHEDULE_STATUS_TOOLS = {"get_rss_schedule_status"}
 
 
 def _clean_mention_text(text: str) -> str:
@@ -122,7 +118,12 @@ def _has_valid_schedule_config(args: Dict[str, Any], user_text: str) -> bool:
         or _has_positive_number(args.get("duration_minutes"))
         or _has_positive_number(args.get("duration_hours"))
         or bool(re.search(r"\d+(?:\.\d+)?\s*(?:시간|분|초)\s*동안", req_text))
-        or bool(re.search(r"(?:월|화|수|목|금|토|일)(?:요일)?\s*\d{1,2}\s*시|\d{1,2}\s*시\s*(?:\d{1,2}\s*분)?\s*까지", req_text))
+        or bool(
+            re.search(
+                r"(?:월|화|수|목|금|토|일)(?:요일)?\s*\d{1,2}\s*시|\d{1,2}\s*시\s*(?:\d{1,2}\s*분)?\s*까지",
+                req_text,
+            )
+        )
     )
 
     return bool(has_interval and has_deadline)
@@ -132,7 +133,6 @@ def _has_valid_single_rss_config(args: Dict[str, Any], user_text: str) -> bool:
     req_text = str(args.get("request_text") or user_text or "").strip()
     if not req_text:
         return False
-    # 추상적/모호한 수집 요청이면 UI로 유도
     generic_only = re.fullmatch(
         r"(?:뉴스|기사|정보|rss|수집|크롤링|가져와|모아줘|긁어와|해줘)+",
         req_text.replace(" ", "").lower(),
@@ -163,7 +163,11 @@ def _open_fallback_picker_ui(
         storage_mode=storage_mode,
     )
     if initial_run_mode == "schedule":
-        from slack.news_mcp.rss_picker_ui import ACTIVE_RSS_PICKERS, _PICKER_LOCK, build_rss_picker_blocks
+        from slack.news_mcp.rss_picker_ui import (
+            ACTIVE_RSS_PICKERS,
+            _PICKER_LOCK,
+            build_rss_picker_blocks,
+        )
 
         with _PICKER_LOCK:
             session = ACTIVE_RSS_PICKERS.get(channel_id)
@@ -189,9 +193,13 @@ def _try_handle_schedule_tool(
     channel_id: str,
     client: Any,
     say: Any,
+    thread_ts: Optional[str] = None,
 ) -> bool:
     if tool_name not in (
-        _SCHEDULE_START_TOOLS | _SCHEDULE_STOP_TOOLS | _SCHEDULE_STATUS_TOOLS
+        _SCHEDULE_PLAN_TOOLS
+        | _SCHEDULE_START_TOOLS
+        | _SCHEDULE_STOP_TOOLS
+        | _SCHEDULE_STATUS_TOOLS
     ):
         return False
 
@@ -200,9 +208,26 @@ def _try_handle_schedule_tool(
         channel_id=channel_id,
         client=client,
         say=say,
+        thread_ts=thread_ts,
         mcp_tools=mcp_tools,
     )
     try:
+        if tool_name in _SCHEDULE_PLAN_TOOLS:
+            plan = ensure_schedule_plan(
+                plan=None,
+                user_request=str(args.get("user_request") or user_text),
+                chosen=args,
+            )
+            say(
+                text=(
+                    f"🗓️ *스케줄 계획 미리보기*\n"
+                    f"• 요청: `{plan.get('request_text')}`\n"
+                    f"• 구간: `{plan.get('started_at_iso')}` ~ `{plan.get('deadline_iso')}`\n"
+                    f"• 반복 텀: `{plan.get('interval_text')}`"
+                )
+            )
+            return True
+
         if tool_name in _SCHEDULE_START_TOOLS:
             if not _has_valid_schedule_config(args, user_text):
                 _open_fallback_picker_ui(
@@ -215,26 +240,20 @@ def _try_handle_schedule_tool(
                 )
                 return True
 
-            raw_res = start_periodic_rss_schedule(
+            start_rss_schedule(
+                plan=None,
+                channel_id=channel_id,
+                client=client,
+                say=say,
                 user_request=str(args.get("user_request") or user_text),
-                interval_seconds=args.get("interval_seconds"),
-                until_iso=args.get("until_iso"),
-                duration_seconds=args.get("duration_seconds"),
-                request_text=args.get("request_text"),
+                chosen=args,
+                storage_mode=args.get("storage_mode"),
+                sqlite_path=args.get("sqlite_path"),
             )
-            parsed = json.loads(raw_res) if isinstance(raw_res, str) else (raw_res or {})
-            if isinstance(parsed, dict) and parsed.get("status") == "started":
-                say(
-                    text=(
-                        f"⏱️ *주기 RSS 수집 스케줄을 시작했어요.*\n"
-                        f"• 요청: `{parsed.get('request_text') or user_text}` ({parsed.get('target_summary') or '자동 매칭'})\n"
-                        f"• 구간: `{parsed.get('started_at')}` ~ `{parsed.get('deadline')}` (텀: `{parsed.get('interval_text')}`)"
-                    )
-                )
             return True
 
         if tool_name in _SCHEDULE_STOP_TOOLS:
-            stop_periodic_rss_schedule()
+            handle_stop_command(say=say)
             return True
 
         if tool_name in _SCHEDULE_STATUS_TOOLS:
@@ -247,7 +266,7 @@ def _try_handle_schedule_tool(
                         f"📊 *현재 주기 RSS 수집 스케줄 상태*\n"
                         f"• 요청: `{raw_status.get('request_text')}` ({raw_status.get('target_summary')})\n"
                         f"• 구간: `{raw_status.get('started_at')}` ~ `{raw_status.get('deadline')}`\n"
-                        f"• 반복 텀: `{raw_status.get('interval_sec')}초` | 수집 중 여부: `{raw_status.get('is_crawling_now')}`"
+                        f"• 반복 텀: `{raw_status.get('interval_text')}` | 수집 중 여부: `{raw_status.get('is_crawling_now')}`"
                     )
                 )
             return True
@@ -303,7 +322,7 @@ def handle_mention(event, say, client):
             _open_fallback_picker_ui(
                 channel_id=channel_id,
                 client=client,
-                initial_run_mode="schedule" if "스케줄" in user_text or "주기" in user_text else "once",
+                initial_run_mode="schedule" if ("스케줄" in user_text or "주기" in user_text) else "once",
                 reason_text="ℹ️ 요청 구성을 정확히 맞추기 위해 RSS 선택/스케줄 UI를 열었습니다.",
             )
             return
@@ -329,27 +348,23 @@ def handle_mention(event, say, client):
                 channel_id=channel_id,
                 client=client,
                 say=say,
+                thread_ts=event.get("thread_ts"),
                 mcp_tools=mcp_tools,
             )
             try:
-                plan = parse_schedule_plan(
-                    user_text=str(args.get("user_request") or user_text),
+                plan = ensure_schedule_plan(
+                    plan=None,
+                    user_request=str(args.get("user_request") or user_text),
                     chosen=args,
                     reference_now=received_at,
                 )
-                started_plan = start_rss_schedule(
+                start_rss_schedule(
                     plan=plan,
                     channel_id=channel_id,
                     client=client,
                     say=say,
-                    mcp_tools=mcp_tools,
-                )
-                say(
-                    text=(
-                        f"⏱️ *주기 RSS 수집 스케줄을 시작했어요.*\n"
-                        f"• 요청: `{started_plan.get('request_text') or user_text}` ({started_plan.get('target_summary') or '자동 매칭'})\n"
-                        f"• 구간: `{started_plan.get('started_at_iso')}` ~ `{started_plan.get('deadline_iso')}` (텀: `{started_plan.get('interval_text')}`)"
-                    )
+                    storage_mode=args.get("storage_mode"),
+                    sqlite_path=args.get("sqlite_path"),
                 )
             except Exception as e:
                 say(text=f"⚠️ 스케줄 처리 중 오류가 발생했습니다: {e}")
@@ -366,6 +381,7 @@ def handle_mention(event, say, client):
         channel_id=channel_id,
         client=client,
         say=say,
+        thread_ts=event.get("thread_ts"),
     ):
         return
 
@@ -417,17 +433,15 @@ def handle_mention(event, say, client):
         return
 
     if tool in ("open_rss_picker_for_slack_tool", "custom_rss_picker"):
-        limit = args.get("limit")
-        storage_mode = args.get("storage_mode")
-
-        res = open_rss_picker_for_slack_tool(
-            channel=channel_id,
-            limit=limit,
-            storage_mode=storage_mode,
+        if not channel_id:
+            say(text="⚠️ 선택 창을 열지 못했습니다: channel 값이 없습니다.")
+            return
+        open_rss_picker(
+            channel_id=channel_id,
             client=client,
+            limit=args.get("limit"),
+            storage_mode=args.get("storage_mode"),
         )
-        if res.get("status") != "ok":
-            say(text=f"⚠️ 선택 창을 열지 못했습니다: {res.get('message', '알 수 없는 오류')}")
         return
 
     if tool in ("get_recent_news_for_quiz", "create_quiz_with_template"):
@@ -573,12 +587,15 @@ def handle_rss_picker_actions(ack, body, client):
         if schedule_cfg and schedule_cfg.get("enabled"):
             limit_hint = f" {lim}개씩" if lim is not None else ""
             req_text = f"{mode}:{','.join(selected)}{limit_hint}".strip()
-            plan = {
-                "started_at": datetime.now(),
-                "deadline": schedule_cfg["deadline"],
-                "interval_sec": schedule_cfg["interval_seconds"],
-                "request_text": req_text,
-            }
+            plan = ensure_schedule_plan(
+                plan={
+                    "started_at": datetime.now(),
+                    "deadline": schedule_cfg["deadline"],
+                    "interval_sec": schedule_cfg["interval_seconds"],
+                    "request_text": req_text,
+                },
+                user_request=req_text,
+            )
             threading.Thread(
                 target=start_rss_schedule,
                 kwargs={
@@ -586,7 +603,6 @@ def handle_rss_picker_actions(ack, body, client):
                     "channel_id": ch,
                     "client": client,
                     "say": lambda text: client.chat_postMessage(channel=ch, text=text),
-                    "mcp_tools": mcp_tools,
                 },
                 daemon=True,
             ).start()

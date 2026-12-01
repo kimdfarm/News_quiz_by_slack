@@ -551,6 +551,12 @@ def invoke_llm_with_meta(
     prefer_local: Optional[bool] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     global _LAST_USED_MODEL
+    ollama_enabled = is_ollama_enabled()
+    ollama_model = (os.getenv("OLLAMA_MODEL") or "gemma3:4b").strip()
+    ollama_base_url = (
+        os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434"
+    ).strip()
+
     use_local_first = _resolve_prefer_local(
         ollama_model=ollama_model,
         explicit_prefer_local=prefer_local,
