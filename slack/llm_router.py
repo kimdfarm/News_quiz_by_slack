@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 import json
 import math
 import os
@@ -7,7 +8,7 @@ import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from datetime import datetime, timedelta
+
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_core.prompt_values import PromptValue
 from langchain_core.runnables import Runnable, RunnableConfig
@@ -106,10 +107,95 @@ def is_ollama_enabled() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
-def _default_prefer_local() -> bool:
-    raw = (os.getenv("PREFER_LOCAL_LLM") or "true").strip().lower()
-    return raw not in ("0", "false", "no", "off")
+def _detect_gpu_vram_gb() -> Tuple[bool, float]:
+    """
+    시스템의 전용 GPU 유무와 최대 VRAM(GB)을 감지합니다.
+    (nvidia-smi 우선 조회, 없으면 PyTorch CUDA 확인)
+    """
+    env_vram = (os.getenv("GPU_VRAM_GB") or "").strip()
+    if env_vram:
+        try:
+            vram = float(env_vram)
+            return (vram > 0), max(0.0, vram)
+        except Exception:
+            pass
 
+    try:
+        import subprocess
+
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        ).decode("utf-8", errors="ignore")
+        vals = []
+        for line in out.strip().splitlines():
+            line = line.strip()
+            if line:
+                vals.append(float(line) / 1024.0)
+        if vals:
+            return True, max(vals)
+    except Exception:
+        pass
+
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            vram_gb = float(getattr(props, "total_memory", 0)) / (1024**3)
+            return True, vram_gb
+    except Exception:
+        pass
+
+    return False, 0.0
+
+
+def _estimate_model_param_b(model_name: str) -> Optional[float]:
+    """모델명에서 파라미터 규모(B 단위)를 대략 추출합니다."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*[bB](?:\b|[:_-])", model_name or "")
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except Exception:
+        return None
+
+
+def _resolve_prefer_local(
+    ollama_model: str,
+    explicit_prefer_local: Optional[bool] = None,
+) -> bool:
+    if explicit_prefer_local is not None:
+        return bool(explicit_prefer_local)
+
+    raw_pref = (os.getenv("PREFER_LOCAL_LLM") or "").strip().lower()
+    if raw_pref in ("1", "true", "yes", "on"):
+        return True
+    if raw_pref in ("0", "false", "no", "off"):
+        return False
+
+    has_gpu, vram_gb = _detect_gpu_vram_gb()
+    if not has_gpu or vram_gb <= 0:
+        return False
+
+    param_b = _estimate_model_param_b(ollama_model)
+    # 대략 1B 모델당 KV캐시/오버헤드 포함 ~1.3GB 여유를 두고 판별
+    if param_b is not None:
+        needed_gb = param_b * 1.3 + 1.5
+        return vram_gb >= needed_gb
+
+    # 파라미터 크기를 알 수 없는 일반 모델은 VRAM 8GB 이상일 때 로컬 우선
+    return vram_gb >= 8.0
+
+
+def _default_prefer_local() -> bool:
+    ollama_model = (os.getenv("OLLAMA_MODEL") or "gemma3:4b").strip()
+    return _resolve_prefer_local(ollama_model, explicit_prefer_local=None)
 
 def _is_excluded_model(model_name: str) -> bool:
     low = (model_name or "").strip().lower()
@@ -465,8 +551,9 @@ def invoke_llm_with_meta(
     prefer_local: Optional[bool] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     global _LAST_USED_MODEL
-    use_local_first = (
-        _default_prefer_local() if prefer_local is None else bool(prefer_local)
+    use_local_first = _resolve_prefer_local(
+        ollama_model=ollama_model,
+        explicit_prefer_local=prefer_local,
     )
     groq_api_key = (os.getenv("GROQ_API_KEY") or "").strip()
     groq_models = get_groq_models()
@@ -576,7 +663,7 @@ def invoke_llm_with_meta(
 def invoke_llm_with_fallback(
     messages: List[BaseMessage],
     temperature: float = 0.0,
-    max_tokens: int = 600,
+    max_tokens: int = 2000,
     prefer_local: Optional[bool] = None,
 ) -> Optional[str]:
     text, _ = invoke_llm_with_meta(
@@ -706,61 +793,6 @@ def _build_candidate_input_specs(
     return specs
 
 
-def _normalize_schedule_args_from_text(
-    user_text: str,
-    parsed: Dict[str, Any],
-    now: Optional[datetime] = None,
-) -> Dict[str, Any]:
-    """LLM이 추출한 스케줄 인자의 날짜 환각 및 interval/duration/limit 혼동을 보정합니다."""
-    if not isinstance(parsed, dict):
-        return parsed
-
-    tool_name = parsed.get("tool")
-    if tool_name != "start_periodic_rss_schedule":
-        return parsed
-
-    current = now or datetime.now()
-    inputs = parsed.get("inputs")
-    if not isinstance(inputs, dict):
-        inputs = {}
-        parsed["inputs"] = inputs
-
-    # 1. 'N분마다' -> interval_seconds (초 단위)
-    m_interval = re.search(r"(\d+)\s*분\s*마다", user_text)
-    if m_interval:
-        mins = max(1, int(m_interval.group(1)))
-        inputs["interval_seconds"] = str(mins * 60)
-
-    # 2. '오전/오후 H시 M분까지' -> 현재 날짜 기준 until_iso
-    m_until = re.search(
-        r"(오전|오후)?\s*(\d{1,2})\s*시(?:\s*(\d{1,2})\s*분)?\s*까지",
-        user_text,
-    )
-    if m_until:
-        meridiem = m_until.group(1)
-        hour = int(m_until.group(2))
-        minute = int(m_until.group(3)) if m_until.group(3) else 0
-        if meridiem == "오후" and hour < 12:
-            hour += 12
-        elif meridiem == "오전" and hour == 12:
-            hour = 0
-        if 0 <= hour <= 23 and 0 <= minute <= 59:
-            target = current.replace(
-                hour=hour, minute=minute, second=0, microsecond=0
-            )
-            if target <= current:
-                target += timedelta(days=1)
-            inputs["until_iso"] = target.isoformat(timespec="seconds")
-            inputs.pop("duration_seconds", None)
-
-    # 3. 'N개씩' -> limit
-    m_limit = re.search(r"(\d+)\s*개\s*씩", user_text)
-    if m_limit:
-        inputs["limit"] = int(m_limit.group(1))
-
-    return parsed
-
-
 def choose_mcp_tool(user_text: str, top_k: int = 4) -> Dict[str, Any]:
     embed_backend, top_scored = retrieve_top_tools_by_embedding(
         user_text=user_text,
@@ -788,19 +820,11 @@ def choose_mcp_tool(user_text: str, top_k: int = 4) -> Dict[str, Any]:
         "판단 규칙:\n"
         "1. 각 후보 도구의 description, examples, inputs 스키마를 비교해 사용자"
         " 의도와 가장 잘 일치하는 도구를 선택하세요.\n"
-        "2. 사용자가 명시한 조건(키워드, 건수, 저장소 모드, 주기, 종료 시각 등)만"
-        " inputs 스키마에 맞춰 추출하고, 언급되지 않은 선택 인자는 생략하거나"
-        " null로 두세요.\n"
-        "3. 시간/주기 규칙:\n"
-        "   - 'N분마다' / 'N시간마다'는 반복 간격인 interval_seconds(초 단위)에"
-        " 넣으세요. (예: '7분마다' -> '420')\n"
-        "   - '오후/오전 H시 M분까지'는 반드시 위 '현재 시각(KST)'의 날짜를"
-        " 기준으로 YYYY-MM-DDTHH:MM:SS 형식의 until_iso로 변환하세요"
-        " (지나간 시각이면 다음 날로 계산).\n"
-        "   - 'N개씩'은 수집 개수 제한인 limit에 정수로 넣으세요.\n"
-        "4. 후보 도구 중 사용자 요청과 맞는 기능이 전혀 없거나 단순 잡담/인사이면"
+        "2. 사용자가 명시한 조건만 각 도구의 inputs 스키마에 맞춰 추출하고,"
+        " 언급되지 않은 선택 인자는 생략하거나 null로 두세요.\n"
+        "3. 후보 도구 중 사용자 요청과 맞는 기능이 전혀 없거나 단순 잡담/인사이면"
         ' {"tool": "none"}을 출력하세요.\n'
-        "5. 마크다운, 코드블록, 부가 설명 없이 오직 순수 JSON 객체 1개만"
+        "4. 마크다운, 코드블록, 부가 설명 없이 오직 순수 JSON 객체 1개만"
         " 출력하세요.\n\n"
         f"임베딩 검색 상위 후보 도구 목록:\n{json.dumps(candidate_inputs, ensure_ascii=False)}"
     )
@@ -815,18 +839,17 @@ def choose_mcp_tool(user_text: str, top_k: int = 4) -> Dict[str, Any]:
                 ' 일절 쓰지 말고 {"tool": "...", ...} 형식의 JSON만 출력하세요.'
             )
         )
+        # choose_mcp_tool() 내부 invoke_llm_with_fallback 호출 시
         raw = invoke_llm_with_fallback(
             messages=[
                 SystemMessage(content=active_prompt),
                 HumanMessage(content=user_text),
             ],
             temperature=0.0,
-            max_tokens=450,
-            prefer_local=(attempt == 0),
+            max_tokens=2700,
+            prefer_local=None,
         )
         parsed = extract_json(raw or "")
-        if isinstance(parsed, dict):
-            parsed = _normalize_schedule_args_from_text(user_text, parsed)
         print(
             f"[DEBUG] text={user_text!r} embed={embed_backend}"
             f" candidates={candidate_names} attempt={attempt+1} -> parsed={parsed}",
@@ -836,6 +859,7 @@ def choose_mcp_tool(user_text: str, top_k: int = 4) -> Dict[str, Any]:
             return parsed
 
     return {"tool": "none"}
+
 
 def resolve_backend_value_with_llm(
     raw_val: Any,
@@ -872,7 +896,7 @@ def resolve_backend_value_with_llm(
             messages=[HumanMessage(content=prompt)],
             temperature=0.0,
             max_tokens=100,
-            prefer_local=True,
+            prefer_local=None,
         )
         or ""
     )
@@ -927,7 +951,7 @@ def resolve_positive_int_with_llm(
             messages=[HumanMessage(content=prompt)],
             temperature=0.0,
             max_tokens=100,
-            prefer_local=True,
+            prefer_local=None,
         )
         or ""
     )
@@ -980,7 +1004,7 @@ def resolve_quiz_keyword_with_llm(
             messages=[HumanMessage(content=prompt)],
             temperature=0.0,
             max_tokens=100,
-            prefer_local=True,
+            prefer_local=None,
         )
         or ""
     )
@@ -1034,8 +1058,8 @@ def extract_delete_args_with_llm(
             HumanMessage(content=user_text),
         ],
         temperature=0.0,
-        max_tokens=300,
-        prefer_local=True,
+        max_tokens=3000,
+        prefer_local=None,
     )
     extracted = extract_json(raw or "") or {}
 
