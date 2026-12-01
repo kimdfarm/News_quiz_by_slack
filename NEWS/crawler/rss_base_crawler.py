@@ -107,8 +107,17 @@ def _persist_article_by_mode(
 
 
 def _get_router_llm_callable():
-        from slack.llm_router import get_last_used_model, get_router_llm
-        return get_router_llm, get_last_used_model
+    from NEWS.core.llm_router import get_last_used_model, get_router_llm
+    return get_router_llm, get_last_used_model
+
+
+def _resolve_env_prefer_local() -> Optional[bool]:
+    raw = (os.getenv("PREFER_LOCAL_LLM") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return None
 
 
 def _get_or_build_chain():
@@ -140,22 +149,16 @@ def _get_or_build_chain():
     ])
 
     max_tokens = int(os.getenv("GROQ_MAX_TOKENS", "700"))
-    prefer_local = (
-        os.getenv("PREFER_LOCAL_LLM", "true").strip().lower()
-        in ("1", "true", "yes", "on")
-    )
-
     router_llm = get_router_llm(
         temperature=0.1,
         max_tokens=max_tokens,
-        prefer_local=prefer_local,
+        prefer_local=_resolve_env_prefer_local(),
     )
 
     _CACHED_CHAIN = (prompt | router_llm | parser).with_config({
         "run_name": "rss_article_chain"
     })
     return _CACHED_CHAIN
-
 
 def get_existing_urls(urls: List[str]) -> set:
     """여러 URL 중 이미 news_perspectives에 존재하는 URL 집합을 반환합니다."""

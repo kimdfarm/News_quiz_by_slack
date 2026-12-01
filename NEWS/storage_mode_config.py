@@ -6,9 +6,9 @@ from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 
 try:
-    from slack.llm_router import extract_json, invoke_llm_with_fallback
+    from NEWS.core.llm_router import extract_json, invoke_llm_with_fallback
 except ImportError:
-    from slack.llm_router import extract_json, invoke_llm_with_fallback
+    from NEWS.core.llm_router import extract_json, invoke_llm_with_fallback
 
 import re
 import requests

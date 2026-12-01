@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional, Tuple
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from slack.llm_router import extract_json, invoke_llm_with_fallback
+from NEWS.core.llm_router import extract_json, invoke_llm_with_fallback
 
 
 load_dotenv()

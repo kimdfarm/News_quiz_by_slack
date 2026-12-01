@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, List, Optional
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from slack.llm_router import extract_json, invoke_llm_with_fallback
+from NEWS.core.llm_router import extract_json, invoke_llm_with_fallback
 
 from NEWS.core.storage_state import (
     is_mode_only_request,
