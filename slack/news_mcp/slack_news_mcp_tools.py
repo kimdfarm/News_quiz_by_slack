@@ -51,13 +51,13 @@ SLACK_NEWS_MCP_REGISTRY: List[Dict[str, Any]] = [
         "intent_tags": ["스케줄", "주기", "반복", "예약", "간격", "마다"],
         "tags": ["스케줄", "주기", "반복", "rss", "예약", "간격", "마다", "슬랙"],
         "description": (
-            "Slack에서 schedule_planner의 표준 시간 계획(시작/종료 시각, 반복 텀, 정제된 요청)을 "
+            "Slack에서 schedule_planner의 표준 시간 계획(시작/종료 시각, 반복 텀, 정제된 요청, 개수)을 "
             "받아 주기적으로 RSS 뉴스를 수집하고, 진행 중 메시지 1개(chat.update)와 "
             "완료 메시지 1개(chat.postMessage)로 2-메시지 리포팅을 수행하는 Slack 전용 스케줄 시작 도구."
         ),
         "examples": [
             "14시까지 5분마다 IT 뉴스 3개씩 모아줘",
-            "1시간 동안 10분 간격으로 경제 뉴스 수집 스케줄 돌려줘",
+            "오후 1시 10분까지 it관련 언론사들 1개씩 7분마다 해줘",
             "30분마다 연합뉴스 정치 5개씩 2시간 동안 가져와",
         ],
         "schema": {
@@ -66,6 +66,7 @@ SLACK_NEWS_MCP_REGISTRY: List[Dict[str, Any]] = [
             "interval_seconds": "number | null (반복 텀, 초 단위)",
             "until_iso": "string | null (종료 시각 ISO-8601)",
             "duration_seconds": "number | null (지속 시간, 초 단위)",
+            "limit": "integer | null (수집 개수 제한, 'N개씩' 요청 시 정수)",
             "request_text": "string | null (정제된 RSS 수집 요청)",
         },
     },

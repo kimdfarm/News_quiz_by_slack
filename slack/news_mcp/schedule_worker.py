@@ -1,6 +1,7 @@
+from datetime import datetime, timedelta
+import re
 import sys
 import threading
-from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -48,6 +49,7 @@ def _llm_json_helper(prompt: str) -> Optional[Dict[str, Any]]:
     )
     return extract_json(raw or "")
 
+
 def _extract_saved_count(result: Any) -> int:
     if isinstance(result, bool) or result is None:
         return 0
@@ -66,6 +68,7 @@ def _extract_saved_count(result: Any) -> int:
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 return max(0, int(val))
     return 0
+
 
 def _llm_text_helper(prompt: str) -> Optional[str]:
     return invoke_llm_with_fallback(
@@ -106,7 +109,7 @@ def parse_schedule_plan(
 
 
 def _normalize_worker_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
-    """외부에서 전달된 plan의 시각/텀 필드를 표준 타입으로 정규화합니다."""
+    """외부에서 전달된 plan의 시각/텀/개수 필드를 표준 타입으로 정규화합니다."""
     now = datetime.now()
     started_at = (
         _parse_standard_datetime(plan.get("started_at"))
@@ -130,6 +133,15 @@ def _normalize_worker_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
         deadline = now + timedelta(seconds=interval_sec)
 
     request_text = str(plan.get("request_text") or "").strip()
+    raw_limit = plan.get("limit")
+    if raw_limit is not None and not isinstance(raw_limit, bool):
+        try:
+            lim_int = int(str(raw_limit).strip())
+            if lim_int > 0 and request_text and not re.search(r"\d+\s*개", request_text):
+                request_text = f"{request_text} {lim_int}개씩".strip()
+        except Exception:
+            pass
+
     return {
         "started_at": started_at,
         "started_at_iso": started_at.isoformat(timespec="seconds"),
