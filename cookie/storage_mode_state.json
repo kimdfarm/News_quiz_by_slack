@@ -1,4 +1,4 @@
 {
-  "storage_mode": "sqlite",
-  "updated_at": "2026-12-02T10:41:58.318993"
+  "storage_mode": "postgres",
+  "updated_at": "2026-12-02T13:58:47.511867"
 }

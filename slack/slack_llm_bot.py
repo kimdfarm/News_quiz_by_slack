@@ -30,9 +30,11 @@ from slack.llm_router import (
 )
 from slack.news_mcp.rss_data_select_picker_ui import (
     FILTER_MODAL_CALLBACK_ID,
+    expire_active_data_picker,
     handle_rss_data_picker_action,
     handle_rss_data_search_modal_submit,
     open_rss_data_search_modal,
+    handle_rss_data_modal_action,
 )
 from slack.news_mcp.rss_picker_ui import (
     LIMIT_MODAL_CALLBACK_ID,
@@ -735,8 +737,17 @@ def handle_mention(event, say, client):
 
     if tool == "query_stored_news":
         say(text="🔍 저장된 뉴스 데이터를 불러오는 중이에요...")
-        target_sqlite = args.get("sqlite_path") or DEFAULT_SQLITE_PATH
-        target_backend = args.get("storage_backend") or args.get("target_backend") or "sqlite"
+        active_backend = (get_active_storage_backend() or "sqlite").strip().lower()
+        target_backend = (
+            args.get("storage_backend")
+            or args.get("target_backend")
+            or active_backend
+        )
+        target_sqlite = (
+            None
+            if str(target_backend).strip().lower() in ("postgres", "postgresql", "neon")
+            else (args.get("sqlite_path") or DEFAULT_SQLITE_PATH)
+        )
         token = set_slack_runtime_context(
             channel_id=channel_id,
             client=client,
@@ -758,6 +769,9 @@ def handle_mention(event, say, client):
         finally:
             reset_slack_runtime_context(token)
         return
+
+
+    
 @app.action("quiz_choice_select")
 def handle_quiz_radio_select(ack):
     ack()
@@ -822,6 +836,11 @@ def handle_message_events(event, say, client):
             channel_id=channel_id,
             client=client,
             reason="새 채팅이 입력되어 이전 RSS 수동 선택 창은 비활성화되었습니다.",
+        )
+        expire_active_data_picker(
+            channel_id=channel_id,
+            client=client,
+            reason="새 채팅이 입력되어 이전 저장 뉴스 조회 창은 비활성화되었습니다.",
         )
 
     thread_ts = event.get("thread_ts")
@@ -906,6 +925,14 @@ def handle_rss_data_search_modal_open_action(ack, body, client):
     ack()
     open_rss_data_search_modal(body=body, client=client)
 
+@app.action(re.compile(r"^rss_data_modal_"))
+def handle_rss_data_modal_actions(ack, body, client):
+    ack()
+    action_id = ((body.get("actions") or [{}])[0]).get("action_id") or ""
+    try:
+        handle_rss_data_modal_action(action_id=action_id, body=body, client=client)
+    except Exception as e:
+        print(f"[MODAL_ACTION_ERR] action_id={action_id}: {e}")
 
 @app.view(FILTER_MODAL_CALLBACK_ID)
 def handle_rss_data_search_modal_view(ack, body, client):

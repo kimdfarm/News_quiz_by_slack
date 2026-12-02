@@ -73,6 +73,12 @@ def _parse_timestamp(raw: Any) -> Optional[str]:
     return s or None
 
 
+def _row_val(row: Any, key: str, idx: int) -> Any:
+    if isinstance(row, dict):
+        return row.get(key)
+    return row[idx]
+
+
 def _query_postgres_news(
     category: Optional[str] = None,
     limit: Optional[int] = None,
@@ -82,7 +88,6 @@ def _query_postgres_news(
     include_raw_content: bool = True,
     include_uncompleted: bool = True,
 ) -> List[Dict[str, Any]]:
-    clean_old_news()
     conn = get_db_connection()
     cur = conn.cursor()
     try:
@@ -94,8 +99,8 @@ def _query_postgres_news(
 
         clean_cat = (category or "").strip()
         if clean_cat and clean_cat != "전체":
-            where_clauses.append("c.name = %s")
-            params.append(clean_cat)
+            where_clauses.append("(c.name = %s OR c.name LIKE %s)")
+            params.extend([clean_cat, f"{clean_cat}/%"])
 
         clean_src = (source or "").strip()
         if clean_src and clean_src != "전체":
@@ -141,27 +146,26 @@ def _query_postgres_news(
         rows = cur.fetchall()
         return [
             {
-                "id": r[0],
-                "title": r[1] or "",
-                "facts": r[2] or "",
-                "opinion": r[3] or "",
-                "stance_type": r[4] or "중립",
-                "url": r[5] or "",
-                "author_name": r[6] or "",
-                "raw_content": r[7] if include_raw_content else None,
-                "issue_title": r[8] or "",
-                "keywords": _parse_keywords_list(r[9]),
-                "source": r[10] or "",
-                "category": r[11] or "",
-                "processing_status": r[12] or "",
-                "published_at": _parse_timestamp(r[13]) or "",
+                "id": _row_val(r, "id", 0),
+                "title": _row_val(r, "title", 1) or "",
+                "facts": _row_val(r, "summary_facts", 2) or "",
+                "opinion": _row_val(r, "author_opinion", 3) or "",
+                "stance_type": _row_val(r, "stance_type", 4) or "중립",
+                "url": _row_val(r, "url", 5) or "",
+                "author_name": _row_val(r, "author_name", 6) or "",
+                "raw_content": _row_val(r, "raw_content", 7) if include_raw_content else None,
+                "issue_title": _row_val(r, "issue_title", 8) or "",
+                "keywords": _parse_keywords_list(_row_val(r, "keywords", 9)),
+                "source": _row_val(r, "source_name", 10) or "",
+                "category": _row_val(r, "category_name", 11) or "",
+                "processing_status": _row_val(r, "processing_status", 12) or "",
+                "published_at": _parse_timestamp(_row_val(r, "published_at", 13)) or "",
             }
             for r in rows
         ]
     finally:
         cur.close()
         conn.close()
-
 
 def _query_sqlite_news(
     category: Optional[str] = None,
