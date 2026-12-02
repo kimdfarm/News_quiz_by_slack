@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from contextvars import ContextVar, Token
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 from mcp.server.mcpserver import MCPServer
 
-from QUIZ.router.quiz_tool_router import route_quiz_tool
+from QUIZ.router.quiz_tool_router import (
+    QUIZ_TOOL_REGISTRY,
+    QUIZ_TYPE_META_BY_TOOL,
+    route_quiz_tool,
+)
 from slack.quiz_mcp.quiz_db_io import handle_quiz_db_manage
 from slack.quiz_mcp.quiz_generation import handle_quiz_generate
 from slack.quiz_mcp.quiz_grading import (
@@ -24,7 +28,20 @@ _SLACK_CTX: ContextVar[Dict[str, Any]] = ContextVar("slack_quiz_ctx", default={}
 
 slack_quiz_mcp = MCPServer("slack-quiz-mcp")
 
-_GENERATE_TOOLS = {
+_DB_MANAGE_TOOLS: Set[str] = {
+    "manage_quiz_project_db",
+    "list_project_quiz_jsons",
+    "delete_project_quiz_items",
+    "extract_project_quiz_fields",
+    "sync_quiz_rag_index_tool",
+    "list_quiz_topics_tool",
+    "query_quizzes_tool",
+    "import_quiz_records_tool",
+    "delete_quiz_tool",
+    "export_quiz_bundle_tool",
+}
+
+_BASE_GENERATE_TOOLS: Set[str] = {
     "generate_quiz_from_sources_tool",
     "regenerate_quiz_tool",
     "index_external_documents_tool",
@@ -61,42 +78,134 @@ def reset_slack_quiz_context(token: Token) -> None:
     _SLACK_CTX.reset(token)
 
 
-@slack_quiz_mcp.tool()
-def generate_quiz_for_slack_tool(
-    user_text: str,
-    keyword: Optional[str] = None,
-    category: Optional[str] = None,
-    question_type: Optional[str] = None,
-    limit: int = 4,
-    llm_rule: Optional[str] = None,
-    custom_rubric: Optional[List[str]] = None,
-) -> Dict[str, Any]:
-    """Slack 채널에 퀴즈를 생성·게시하고 스레드 채점 세션을 바인딩합니다."""
+def _run_quiz_generate_from_ctx(chosen: Dict[str, Any], user_text: str = "") -> Dict[str, Any]:
     ctx = _SLACK_CTX.get() or {}
     say = ctx.get("say")
     event = dict(ctx.get("event") or {})
     if ctx.get("channel_id") and not event.get("channel"):
         event["channel"] = ctx["channel_id"]
 
-    chosen = {
+    effective_text = (user_text or ctx.get("user_text") or "").strip()
+    if not callable(say):
+        return {"status": "error", "message": "Slack say 콜백이 설정되지 않았습니다."}
+
+    handle_quiz_generate(
+        event=event,
+        user_text=effective_text,
+        chosen=chosen,
+        say=say,
+        mcp_tools=ctx.get("mcp_tools"),
+    )
+    return {
+        "status": "ok",
+        "tool": chosen.get("tool"),
+        "question_type": chosen.get("question_type"),
+        "channel_id": event.get("channel"),
+    }
+
+
+def _make_type_quiz_tool_fn(tool_name: str, meta: Dict[str, Any]) -> Callable[..., Dict[str, Any]]:
+    def _tool_handler(
+        user_text: str = "",
+        topic: Optional[str] = None,
+        keyword: Optional[str] = None,
+        category: Optional[str] = None,
+        texts: Optional[List[str]] = None,
+        documents: Optional[List[Dict[str, Any]]] = None,
+        json_payload: Any = None,
+        file_path: Optional[str] = None,
+        source_name: str = "rag",
+        limit: Optional[int] = None,
+        num_choices: Optional[int] = None,
+        num_correct: Optional[int] = None,
+        rag_namespace: Optional[str] = None,
+        llm_rule: Optional[str] = None,
+        custom_rubric: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        chosen: Dict[str, Any] = {
+            "tool": tool_name,
+            "question_type": meta.get("question_type"),
+            "is_essay": meta.get("is_essay"),
+            "user_text": user_text,
+            "topic": topic,
+            "keyword": keyword,
+            "category": category,
+            "texts": texts,
+            "documents": documents,
+            "json_payload": json_payload,
+            "file_path": file_path,
+            "source_name": source_name,
+            "limit": limit if limit is not None else meta.get("default_limit"),
+            "num_choices": num_choices,
+            "num_correct": num_correct,
+            "rag_namespace": rag_namespace,
+            "llm_rule": llm_rule,
+            "custom_rubric": custom_rubric,
+        }
+        return _run_quiz_generate_from_ctx(chosen=chosen, user_text=user_text)
+
+    _tool_handler.__name__ = tool_name
+    _tool_handler.__doc__ = (
+        f"[{meta.get('question_type')}] {tool_name} - "
+        "컨텍스트 및 RAG 데이터를 기반으로 해당 유형의 퀴즈를 생성합니다."
+    )
+    return _tool_handler
+
+
+def _register_dynamic_quiz_type_tools() -> Set[str]:
+    registered_names: Set[str] = set()
+    for spec in QUIZ_TOOL_REGISTRY:
+        t_name = str(spec.get("tool") or "").strip()
+        if not t_name or t_name in _DB_MANAGE_TOOLS or t_name in _BASE_GENERATE_TOOLS:
+            continue
+        meta = QUIZ_TYPE_META_BY_TOOL.get(t_name) or {
+            "question_type": t_name.replace("generate_", "").replace("_quiz_tool", ""),
+            "is_essay": False,
+            "default_limit": 4,
+        }
+        handler_fn = _make_type_quiz_tool_fn(t_name, meta)
+        slack_quiz_mcp.tool(name=t_name)(handler_fn)
+        globals()[t_name] = handler_fn
+        registered_names.add(t_name)
+    return registered_names
+
+
+_DYNAMIC_TYPE_TOOLS: Set[str] = _register_dynamic_quiz_type_tools()
+_GENERATE_TOOLS: Set[str] = _BASE_GENERATE_TOOLS | _DYNAMIC_TYPE_TOOLS
+
+
+def get_registered_quiz_tool_names() -> Set[str]:
+    """llm_bot이 가져다 쓸 수 있도록 등록된 전체 퀴즈 도구 이름을 반환합니다."""
+    registry_names = {
+        str(item.get("tool") or "").strip()
+        for item in QUIZ_TOOL_REGISTRY
+        if item.get("tool")
+    }
+    return _GENERATE_TOOLS | _DB_MANAGE_TOOLS | registry_names
+
+
+@slack_quiz_mcp.tool()
+def generate_quiz_for_slack_tool(
+    user_text: str,
+    keyword: Optional[str] = None,
+    category: Optional[str] = None,
+    question_type: Optional[str] = None,
+    limit: Optional[int] = None,
+    llm_rule: Optional[str] = None,
+    custom_rubric: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Slack 채널에 퀴즈를 생성·게시하고 스레드 채점 세션을 바인딩합니다."""
+    chosen: Dict[str, Any] = {
         "tool": "create_quiz_with_template",
         "keyword": keyword,
         "category": category,
         "question_type": question_type,
-        "limit": limit,
         "llm_rule": llm_rule,
         "custom_rubric": custom_rubric,
     }
-    if callable(say):
-        handle_quiz_generate(
-            event=event,
-            user_text=user_text or ctx.get("user_text") or "",
-            chosen=chosen,
-            say=say,
-            mcp_tools=ctx.get("mcp_tools"),
-        )
-        return {"status": "ok", "channel_id": event.get("channel")}
-    return {"status": "error", "message": "Slack say 콜백이 설정되지 않았습니다."}
+    if limit is not None:
+        chosen["limit"] = limit
+    return _run_quiz_generate_from_ctx(chosen=chosen, user_text=user_text)
 
 
 @slack_quiz_mcp.tool()

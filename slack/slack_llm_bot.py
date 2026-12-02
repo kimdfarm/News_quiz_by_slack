@@ -81,6 +81,7 @@ from slack.news_mcp.storage_file_ops import process_slack_files
 from slack.quiz_mcp.slack_quiz_mcp_server import (
     dispatch_quiz_request_for_slack_tool,
     generate_quiz_for_slack_tool,
+    get_registered_quiz_tool_names,
     handle_quiz_choice_submit_for_slack,
     handle_quiz_essay_open_for_slack,
     handle_quiz_essay_submit_for_slack,
@@ -88,6 +89,7 @@ from slack.quiz_mcp.slack_quiz_mcp_server import (
     manage_quiz_project_for_slack_tool,
     reset_slack_quiz_context,
     set_slack_quiz_context,
+    slack_quiz_mcp,
 )
 from slack.quiz_mcp.quiz_news_fetcher import (
     get_recent_news_for_quiz,
@@ -95,23 +97,8 @@ from slack.quiz_mcp.quiz_news_fetcher import (
 )
 
 patch_quiz_engine_fetcher()
-QUIZ_ALL_TOOLS = {
-    "get_recent_news_for_quiz",
-    "create_quiz_with_template",
-    "manage_quiz_project_db",
-    "list_project_quiz_jsons",
-    "delete_project_quiz_items",
-    "extract_project_quiz_fields",
-    "generate_quiz_from_sources_tool",
-    "regenerate_quiz_tool",
-    "index_external_documents_tool",
-    "sync_quiz_rag_index_tool",
-    "list_quiz_topics_tool",
-    "query_quizzes_tool",
-    "import_quiz_records_tool",
-    "delete_quiz_tool",
-    "export_quiz_bundle_tool",
-}
+QUIZ_ALL_TOOLS = get_registered_quiz_tool_names()
+
 load_dotenv()
 
 

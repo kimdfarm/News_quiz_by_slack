@@ -41,6 +41,12 @@
       "topic": "AI_기술과_시장_변동성의_이중고",
       "file": "AI_기술과_시장_변동성의_이중고.json",
       "channel_id": "C0C5QEAQYBH"
+    },
+    "1796222134.761939": {
+      "quiz_id": "quiz_ca3cefae08",
+      "topic": "휴머노이드_로봇과_AI_농업_드론",
+      "file": "휴머노이드_로봇과_AI_농업_드론.json",
+      "channel_id": "C0C5QEAQYBH"
     }
   },
   "quizzes": {
@@ -85,6 +91,12 @@
       "file": "AI_기술과_시장_변동성의_이중고.json",
       "question_type": "multi_perspective",
       "langsmith_project": "quiz-AI-0c78f6f9"
+    },
+    "quiz_ca3cefae08": {
+      "topic": "IT",
+      "file": "IT.json",
+      "question_type": "csat_passage_set",
+      "langsmith_project": "quiz-IT-ec6d1014"
     }
   }
 }

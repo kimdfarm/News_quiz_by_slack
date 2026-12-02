@@ -6,7 +6,10 @@ import re
 from typing import Any, Dict, List, Optional, Tuple, Callable
 
 from langchain_core.messages import HumanMessage
-
+from QUIZ.router.quiz_tool_router import (
+    QUIZ_TYPE_META_BY_TOOL,
+    interpret_quiz_request_with_llm,
+)
 from QUIZ.quiz_engine import (
     build_quiz_slack_blocks,
     format_quiz_for_slack,
@@ -284,6 +287,207 @@ def _retitle_quiz_record_to_own_file(
     updated_result["saved_path"] = saved_file
     return updated_result
 
+def _populate_rag_sources_and_urls(
+    result: Dict[str, Any],
+    default_topic: str,
+) -> Dict[str, Any]:
+    """
+    RAG에서 가져온 articles 및 기존 레코드 정보를 바탕으로
+    source_excerpts와 source_urls를 채우고 저장 파일에 반영합니다.
+    """
+    rec = dict(result.get("quiz_record") or {})
+    if not rec or result.get("aborted") or rec.get("aborted_no_articles"):
+        return result
+
+    raw_articles = [normalize_article_url(a) for a in (result.get("articles") or []) if isinstance(a, dict)]
+    existing_excerpts = [e for e in (rec.get("source_excerpts") or []) if isinstance(e, dict)]
+    existing_urls = extract_urls_from_record(rec)
+
+    collected_urls: List[str] = list(existing_urls)
+    for art in raw_articles:
+        u = str(art.get("url") or art.get("link") or art.get("source_url") or "").strip()
+        if u and u not in collected_urls:
+            collected_urls.append(u)
+    for ex in existing_excerpts:
+        u = str(ex.get("url") or ex.get("link") or "").strip()
+        if u and u not in collected_urls:
+            collected_urls.append(u)
+
+    built_excerpts: List[Dict[str, Any]] = []
+    if existing_excerpts:
+        for idx, ex in enumerate(existing_excerpts):
+            item = dict(ex)
+            src_name = (
+                item.get("source")
+                or item.get("publisher")
+                or (raw_articles[idx].get("source") if idx < len(raw_articles) else None)
+                or (raw_articles[idx].get("publisher") if idx < len(raw_articles) else None)
+                or default_topic
+            )
+            title = (
+                item.get("title")
+                or (raw_articles[idx].get("title") if idx < len(raw_articles) else "")
+                or ""
+            )
+            summary = (
+                item.get("summary")
+                or item.get("snippet")
+                or item.get("content")
+                or (raw_articles[idx].get("summary") if idx < len(raw_articles) else "")
+                or (raw_articles[idx].get("content") if idx < len(raw_articles) else "")
+                or ""
+            )
+            url_val = str(item.get("url") or "").strip() or (
+                collected_urls[idx] if idx < len(collected_urls) else ""
+            )
+            item["source"] = clean_text_whitespace(str(src_name))
+            if title:
+                item["title"] = clean_text_whitespace(str(title))
+            item["summary"] = clean_text_whitespace(str(summary))[:600]
+            if url_val:
+                item["url"] = url_val
+            built_excerpts.append(item)
+    else:
+        for idx, art in enumerate(raw_articles):
+            src_name = (
+                art.get("source")
+                or art.get("publisher")
+                or art.get("press")
+                or default_topic
+            )
+            title = clean_text_whitespace(str(art.get("title") or ""))
+            body = clean_text_whitespace(
+                str(
+                    art.get("summary")
+                    or art.get("description")
+                    or art.get("content")
+                    or art.get("text")
+                    or ""
+                )
+            )
+            excerpt_text = f"[{title}] {body}".strip() if title and body else (body or title)
+            url_val = str(art.get("url") or art.get("link") or "").strip() or (
+                collected_urls[idx] if idx < len(collected_urls) else ""
+            )
+            entry: Dict[str, Any] = {
+                "source": clean_text_whitespace(str(src_name)),
+                "title": title,
+                "summary": excerpt_text[:600],
+            }
+            if url_val:
+                entry["url"] = url_val
+            built_excerpts.append(entry)
+
+    # 기존 source_count가 있고 excerpts가 적다면 레코드의 passage/topic 기반 백업 발췌라도 남김
+    if not built_excerpts and rec.get("passage"):
+        built_excerpts.append({
+            "source": str(rec.get("topic") or default_topic),
+            "title": str(rec.get("title") or ""),
+            "summary": clean_text_whitespace(str(rec.get("passage") or ""))[:600],
+            "url": collected_urls[0] if collected_urls else "",
+        })
+
+    rec["source_excerpts"] = built_excerpts
+    rec["source_urls"] = collected_urls
+    if built_excerpts and not rec.get("source_count"):
+        rec["source_count"] = len(built_excerpts)
+
+    updated = dict(result)
+    updated["articles"] = raw_articles
+    updated["quiz_record"] = rec
+
+    topic_key = str(rec.get("topic") or default_topic or "general")
+    try:
+        saved_file = quiz_dbms.save_quiz(topic=topic_key, quiz_record=rec)
+        attach_top_level_source_urls(saved_file, collected_urls, rec)
+        updated["saved_path"] = saved_file
+    except Exception:
+        pass
+
+    return updated
+
+
+def _build_question_and_answer_section(rec: Dict[str, Any]) -> str:
+    """
+    레코드의 questions[0].stem, choices, answer, explanation을 모아
+    지문과 함께 볼 수 있는 텍스트 블록을 만듭니다.
+    """
+    q_list = rec.get("questions") or []
+    q0 = q_list[0] if q_list and isinstance(q_list[0], dict) else {}
+
+    q_num = q0.get("number", 1)
+    stem = clean_text_whitespace(str(q0.get("stem") or "")).strip()
+    choices = [clean_text_whitespace(str(c)) for c in (q0.get("choices") or []) if str(c).strip()]
+    answer_text = clean_text_whitespace(str(q0.get("answer") or "")).strip()
+    answer_indices = q0.get("answer_indices") or []
+    explanation = clean_text_whitespace(str(q0.get("explanation") or "")).strip()
+    intent_text = _extract_essay_intent_text(rec) if _is_essay_quiz_record(rec) else ""
+
+    lines: List[str] = []
+    if stem:
+        lines.append(f"*❓ 문항 {q_num}.* {stem}")
+    if choices:
+        lines.append("*선택지*")
+        for ch in choices:
+            lines.append(f"• {ch}")
+    if intent_text:
+        lines.append(f"*🎯 출제 의도*\n• {intent_text}")
+    if answer_text or answer_indices:
+        idx_part = f" (번호: {', '.join(str(i) for i in answer_indices)})" if answer_indices else ""
+        lines.append(f"*✅ 정답*{idx_part}\n> {answer_text or '별도 기재 없음'}")
+    if explanation:
+        lines.append(f"*💡 해설 및 피드백 기준*\n{explanation}")
+
+    return "\n".join(lines).strip()
+
+
+def _append_qa_blocks_to_slack_blocks(
+    blocks: Optional[List[Dict[str, Any]]],
+    rec: Dict[str, Any],
+) -> Optional[List[Dict[str, Any]]]:
+    if not isinstance(blocks, list) or not blocks:
+        return blocks
+
+    qa_text = _build_question_and_answer_section(rec)
+    if not qa_text:
+        return blocks
+
+    existing_all = json.dumps(blocks, ensure_ascii=False)
+    q0 = ((rec.get("questions") or [{}])[0]) if isinstance(rec.get("questions"), list) else {}
+    stem = clean_text_whitespace(str(q0.get("stem") or "")).strip()
+    if stem and stem in existing_all and ("✅ 정답" in existing_all or "💡 해설" in existing_all):
+        return blocks
+
+    qa_blocks: List[Dict[str, Any]] = [
+        {"type": "divider"},
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": qa_text[:2900],
+            },
+        },
+    ]
+
+    insert_idx = len(blocks)
+    for idx, blk in enumerate(blocks):
+        if not isinstance(blk, dict):
+            continue
+        if blk.get("type") in ("actions",):
+            insert_idx = idx
+            break
+        if blk.get("type") == "context":
+            ctx_txt = " ".join(
+                str((e or {}).get("text") or "")
+                for e in (blk.get("elements") or [])
+                if isinstance(e, dict)
+            )
+            if "스레드" in ctx_txt or "제출" in ctx_txt or "반박" in ctx_txt:
+                insert_idx = idx
+                break
+
+    return list(blocks[:insert_idx]) + qa_blocks + list(blocks[insert_idx:])
+
 
 def _post_and_bind_thread(
     result: Dict[str, Any], event: Dict[str, Any], say: Any
@@ -301,10 +505,19 @@ def _post_and_bind_thread(
     fallback_text = format_quiz_for_slack(
         result,
         articles=result.get("articles"),
-        show_sources=False,
+        show_sources=True,
         show_rubric=False,
     )
-    blocks = build_quiz_slack_blocks(result, show_sources=False, show_rubric=False)
+    blocks = build_quiz_slack_blocks(result, show_sources=True, show_rubric=False)
+
+    qa_section = _build_question_and_answer_section(rec)
+    q0 = ((rec.get("questions") or [{}])[0]) if isinstance(rec.get("questions"), list) else {}
+    stem = clean_text_whitespace(str(q0.get("stem") or "")).strip()
+    if qa_section and (not stem or stem not in fallback_text):
+        fallback_text = f"{fallback_text}\n\n{qa_section}"
+
+    blocks = _append_qa_blocks_to_slack_blocks(blocks, rec)
+
     posted = say(text=fallback_text, blocks=blocks)
     posted_data = getattr(posted, "data", posted) if posted is not None else {}
     thread_ts = None
@@ -324,7 +537,6 @@ def _post_and_bind_thread(
             list(rec.get("source_urls") or []),
             rec,
         )
-
 def _is_essay_quiz_record(rec: Dict[str, Any], q_type: Optional[str] = None) -> bool:
     if bool(rec.get("is_essay")):
         return True
@@ -578,20 +790,48 @@ def handle_quiz_generate(
         return
 
     merged = unwrap_tool_args(chosen)
-    candidate_kw = clean_str_arg(merged.get("keyword")) or clean_str_arg(
-        merged.get("category")
+    tool_name = str(merged.get("tool") or "").strip()
+    tool_meta = QUIZ_TYPE_META_BY_TOOL.get(tool_name) or {}
+
+    interpreted = interpret_quiz_request_with_llm(
+        user_text=user_text,
+        context={
+            "selected_tool": tool_name,
+            "channel_id": channel_id,
+            "has_files": bool(event.get("files")),
+        },
+        default_limit=int(tool_meta.get("default_limit") or 4),
     )
-    q_type = clean_str_arg(merged.get("question_type"))
-    num_choices, num_correct = _parse_n_m(user_text)
+
+    candidate_kw = (
+        clean_str_arg(merged.get("keyword"))
+        or clean_str_arg(merged.get("category"))
+        or clean_str_arg(merged.get("topic"))
+        or interpreted.get("keyword")
+    )
+    q_type = (
+        clean_str_arg(merged.get("question_type"))
+        or tool_meta.get("question_type")
+        or interpreted.get("question_type")
+    )
+    num_choices = interpreted["num_choices"]
+    num_correct = interpreted["num_correct"]
+    limit = interpreted["limit"]
+    llm_rule = clean_str_arg(merged.get("llm_rule")) or interpreted.get("llm_rule")
+
+    raw_rubric = merged.get("custom_rubric")
+    rubric_list = (
+        [str(x) for x in raw_rubric] if isinstance(raw_rubric, list) else None
+    )
+
     safe_llm_fn = _make_safe_llm_fn(llm_for_quiz_graph)
 
     regen_info = _detect_regeneration_request(user_text, candidate_kw)
     if regen_info:
         say(
             text=(
-                "♻️ 기존 프로젝트 문제를 바탕으로 *독립된 새"
-                f" 문제*({num_choices}지선다·{num_correct}정답)로 재탄생시키는"
-                " 중이에요..."
+                "♻️ 기존 프로젝트 문제를 바탕으로 *독립된 새 문제*로"
+                " 재탄생시키는 중이에요..."
             )
         )
         regen_result = regenerate_quiz_from_record(
@@ -604,40 +844,46 @@ def handle_quiz_generate(
             num_choices=num_choices,
             num_correct=num_correct,
         )
+        regen_result = _retitle_quiz_record_to_own_file(
+            regen_result, default_topic=candidate_kw or "AI"
+        )
+        regen_result = _ensure_essay_question_and_intent(
+            regen_result, q_type=q_type or regen_info.get("target_format")
+        )
         _post_and_bind_thread(regen_result, event=event, say=say)
         return
 
     raw_kw = resolve_quiz_keyword_with_llm(candidate_kw, user_text=user_text)
-    llm_rule = clean_str_arg(merged.get("llm_rule"))
-    raw_rubric = merged.get("custom_rubric")
-    rubric_list = (
-        [str(x) for x in raw_rubric] if isinstance(raw_rubric, list) else None
+
+    is_essay_mode = bool(interpreted.get("is_essay")) or bool(tool_meta.get("is_essay")) or (
+        q_type in ("short_answer", "essay", "fill_in_the_blank", "multi_perspective")
     )
-    limit = (
-        resolve_positive_int_with_llm(
-            merged.get("limit"),
-            user_text=user_text,
-            field_name="limit",
-            default=4,
-        )
-        or 4
+    mode_desc = (
+        f"유형: `{q_type}`"
+        if is_essay_mode
+        else f"유형: `{q_type or 'multiple_choice'}` · {num_choices}지선다·{num_correct}정답"
     )
 
     say(
         text=(
-            "🧠 하이브리드 RAG + *LangGraph + LangSmith*로 1문항"
-            f" 퀴즈({num_choices}지선다·{num_correct}정답)를 생성해 새 문제 제목 파일로"
-            " 저장 중이에요..."
+            f"🧠 하이브리드 RAG(최대 {limit}건 조회) + *LangGraph + LangSmith*로 "
+            f"1문항 퀴즈({mode_desc})를 생성해 새 문제 제목 파일로 저장 중이에요..."
         )
     )
-    result = generate_and_save_quiz_with_graph(
-        user_text=user_text,
-        fetch_articles_fn=lambda kw, lim: fetch_articles_for_quiz(
+
+    def _fetch_rag_items(kw: Optional[str], lim: int) -> List[Dict[str, Any]]:
+        effective_lim = max(1, int(lim or limit))
+        items = fetch_articles_for_quiz(
             kw,
-            lim,
+            effective_lim,
             mcp_tools=mcp_tools,
             user_text=user_text,
-        ),
+        )
+        return list(items or [])
+
+    result = generate_and_save_quiz_with_graph(
+        user_text=user_text,
+        fetch_articles_fn=_fetch_rag_items,
         llm_call_fn=safe_llm_fn,
         dbms=quiz_dbms,
         keyword=raw_kw,
@@ -648,7 +894,8 @@ def handle_quiz_generate(
         num_choices=num_choices,
         num_correct=num_correct,
     )
-    result = _retitle_quiz_record_to_own_file(result, default_topic=raw_kw or "AI")
+    result = _retitle_quiz_record_to_own_file(result, default_topic=raw_kw or "AUTO")
+    result = _populate_rag_sources_and_urls(result, default_topic=raw_kw or "AUTO")
     result = _ensure_essay_question_and_intent(result, q_type=q_type)
     _post_and_bind_thread(result, event=event, say=say)
 

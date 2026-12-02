@@ -25,43 +25,189 @@ from QUIZ.llm_router import (
     unwrap_tool_args,
 )
 
-QUIZ_TOOL_REGISTRY: List[Dict[str, Any]] = [
+_COMMON_QUIZ_GEN_SCHEMA: Dict[str, str] = {
+    "user_text": "string",
+    "topic": "string | null",
+    "keyword": "string | null",
+    "category": "string | null",
+    "texts": "list[string] | null",
+    "documents": "list[object] | null",
+    "json_payload": "any | null",
+    "file_path": "string | null",
+    "source_name": "string",
+    "limit": "integer | null",
+    "num_choices": "integer | null",
+    "num_correct": "integer | null",
+    "rag_namespace": "string | null",
+    "llm_rule": "string | null",
+    "custom_rubric": "list[string] | null",
+}
+
+# 새 문제 유형을 확장할 때는 아래 리스트에 딕셔너리 1개씩만 추가하세요.
+_QUIZ_TYPE_DEFINITIONS: List[Dict[str, Any]] = [
     {
-        "tool": "generate_quiz_from_sources_tool",
+        "tool": "generate_multiple_choice_quiz_tool",
+        "question_type": "multiple_choice",
+        "is_essay": False,
+        "default_limit": 4,
         "description": (
-            "외부 텍스트/문서/JSON/파일 또는 기존 퀴즈 RAG·소스 데이터를 바탕으로 "
-            "객관식/서술형 퀴즈를 생성하고 PROJECT 저장소에 저장합니다."
+            "외부 텍스트/문서/JSON/파일 또는 RAG·소스 데이터를 바탕으로 "
+            "객관식(선지 선택형) 퀴즈를 생성하고 PROJECT 저장소에 저장합니다."
         ),
         "intent_tags": [
-            "퀴즈 생성",
-            "문제 출제",
-            "외부 자료 퀴즈",
-            "문서 기반 문제",
-            "텍스트로 퀴즈",
-            "json으로 문제",
+            "객관식 퀴즈",
+            "선다형 문제",
+            "보기형 퀴즈",
+            "문서 기반 객관식",
+            "RAG 객관식 생성",
         ],
         "examples": [
             "이 텍스트로 4지선다 퀴즈 만들어줘",
-            "첨부한 문서 내용으로 서술형 문제 출제해줘",
-            "반도체 주제로 퀴즈 생성해줘",
+            "첨부한 문서 내용으로 객관식 문제 출제해줘",
+            "반도체 주제로 객관식 퀴즈 생성해줘",
         ],
-        "schema": {
-            "user_text": "string",
-            "topic": "string | null",
-            "texts": "list[string] | null",
-            "documents": "list[object] | null",
-            "json_payload": "any | null",
-            "file_path": "string | null",
-            "source_name": "string",
-            "question_type": "string | null",
-            "limit": "integer",
-            "num_choices": "integer | null",
-            "num_correct": "integer | null",
-            "rag_namespace": "string | null",
-            "llm_rule": "string | null",
-            "custom_rubric": "list[string] | null",
-        },
     },
+    {
+        "tool": "generate_short_answer_quiz_tool",
+        "question_type": "short_answer",
+        "is_essay": True,
+        "default_limit": 3,
+        "description": (
+            "외부 텍스트/문서/JSON/파일 또는 RAG·소스 데이터를 바탕으로 "
+            "핵심 용어·개념·수치 등을 짧게 답하는 주관식(단답형) 퀴즈를 생성하고 "
+            "PROJECT 저장소에 저장합니다."
+        ),
+        "intent_tags": [
+            "주관식 퀴즈",
+            "단답형 문제",
+            "핵심어 문제",
+            "문서 기반 주관식",
+            "RAG 단답형 생성",
+        ],
+        "examples": [
+            "이 자료로 주관식 단답형 퀴즈 만들어줘",
+            "AI 문서 내용으로 주관식 문제 출제해줘",
+        ],
+    },
+    {
+        "tool": "generate_essay_quiz_tool",
+        "question_type": "essay",
+        "is_essay": True,
+        "default_limit": 5,
+        "description": (
+            "외부 텍스트/문서/JSON/파일 또는 RAG·소스 데이터를 바탕으로 "
+            "쟁점 분석·원인·견해를 논리적으로 작성하는 서술형(논술형) 퀴즈를 생성하고 "
+            "PROJECT 저장소에 저장합니다."
+        ),
+        "intent_tags": [
+            "서술형 퀴즈",
+            "논술형 문제",
+            "견해 서술 문제",
+            "문서 기반 서술형",
+            "RAG 서술형 생성",
+        ],
+        "examples": [
+            "첨부한 문서 내용으로 서술형 문제 출제해줘",
+            "이 텍스트로 논술형 퀴즈 만들어줘",
+        ],
+    },
+    {
+        "tool": "generate_ox_quiz_tool",
+        "question_type": "ox_quiz",
+        "is_essay": False,
+        "default_limit": 3,
+        "description": (
+            "외부 텍스트/문서/JSON/파일 또는 RAG·소스 데이터를 바탕으로 "
+            "진술의 참/거짓(O/X)을 판별하는 퀴즈를 생성하고 PROJECT 저장소에 저장합니다."
+        ),
+        "intent_tags": [
+            "OX 퀴즈",
+            "진위 판별 문제",
+            "참거짓 퀴즈",
+            "문서 기반 OX",
+            "RAG 진위형 생성",
+        ],
+        "examples": [
+            "이 문서 내용으로 OX 퀴즈 만들어줘",
+            "제공한 텍스트 기반 참거짓 문제 출제해줘",
+        ],
+    },
+    {
+        "tool": "generate_fill_blank_quiz_tool",
+        "question_type": "fill_in_the_blank",
+        "is_essay": True,
+        "default_limit": 3,
+        "description": (
+            "외부 텍스트/문서/JSON/파일 또는 RAG·소스 데이터를 바탕으로 "
+            "핵심 개념이나 문장의 빈칸을 채우는 빈칸 추론형 퀴즈를 생성하고 "
+            "PROJECT 저장소에 저장합니다."
+        ),
+        "intent_tags": [
+            "빈칸 퀴즈",
+            "빈칸 추론 문제",
+            "문장 완성 퀴즈",
+            "문서 기반 빈칸형",
+            "RAG 빈칸형 생성",
+        ],
+        "examples": [
+            "이 텍스트로 빈칸 추론 퀴즈 만들어줘",
+            "첨부 자료 핵심 개념 빈칸 문제 출제해줘",
+        ],
+    },
+    {
+        "tool": "generate_multi_perspective_quiz_tool",
+        "question_type": "multi_perspective",
+        "is_essay": True,
+        "default_limit": 6,
+        "description": (
+            "외부 텍스트/문서/JSON/파일 또는 RAG·소스 데이터를 바탕으로 "
+            "복수 관점과 입장을 비교·논증하는 다각도 비교 서술형 퀴즈를 생성하고 "
+            "PROJECT 저장소에 저장합니다."
+        ),
+        "intent_tags": [
+            "다각도 비교 퀴즈",
+            "관점 비교 문제",
+            "논증 비교 퀴즈",
+            "문서 기반 다각도형",
+            "RAG 비교 논증 생성",
+        ],
+        "examples": [
+            "이 자료들로 관점 비교 서술형 퀴즈 만들어줘",
+            "여러 문서의 입장을 비교하는 논증 문제 출제해줘",
+        ],
+    },
+]
+
+
+def _build_quiz_type_tools() -> List[Dict[str, Any]]:
+    built: List[Dict[str, Any]] = []
+    for item in _QUIZ_TYPE_DEFINITIONS:
+        built.append({
+            "tool": item["tool"],
+            "description": item["description"],
+            "intent_tags": list(item["intent_tags"]),
+            "examples": list(item["examples"]),
+            "schema": dict(_COMMON_QUIZ_GEN_SCHEMA),
+            "_meta": {
+                "question_type": item["question_type"],
+                "is_essay": item["is_essay"],
+                "default_limit": item["default_limit"],
+            },
+        })
+    return built
+
+
+QUIZ_TYPE_TOOLS: List[Dict[str, Any]] = _build_quiz_type_tools()
+QUIZ_TYPE_META_BY_TOOL: Dict[str, Dict[str, Any]] = {
+    entry["tool"]: entry["_meta"] for entry in QUIZ_TYPE_TOOLS
+}
+QUIZ_TYPE_META_BY_QTYPE: Dict[str, Dict[str, Any]] = {
+    entry["_meta"]["question_type"]: {"tool": entry["tool"], **entry["_meta"]}
+    for entry in QUIZ_TYPE_TOOLS
+}
+
+QUIZ_TOOL_REGISTRY: List[Dict[str, Any]] = [
+    *QUIZ_TYPE_TOOLS,
     {
         "tool": "regenerate_quiz_tool",
         "description": (
@@ -172,6 +318,81 @@ QUIZ_TOOL_REGISTRY: List[Dict[str, Any]] = [
 VALID_QUIZ_TOOLS = {item["tool"] for item in QUIZ_TOOL_REGISTRY} | {"none"}
 
 
+def interpret_quiz_request_with_llm(
+    user_text: str,
+    context: Optional[Dict[str, Any]] = None,
+    default_limit: int = 4,
+) -> Dict[str, Any]:
+    """
+    사용자 요청 글에서 문제 유형·선지 수·정답 수·최대 참조 자료 수(limit)·키워드 등을
+    규칙/정규식 하드코딩 없이 LLM으로 해석합니다.
+    """
+    prompt = (
+        "당신은 퀴즈 요청 해석기입니다. 사용자 요청 글을 읽고 출제 조건을 구조화된 JSON 1개로만 반환하세요.\n"
+        "추측이나 임의 규칙을 만들지 말고 요청에 드러난 의도만 반영하세요.\n"
+        "반환 스키마:\n"
+        "{\n"
+        '  "question_type": "multiple_choice | short_answer | essay | ox_quiz | fill_in_the_blank | multi_perspective | null",\n'
+        '  "is_essay": "boolean | null",\n'
+        '  "num_choices": "integer | null",\n'
+        '  "num_correct": "integer | null",\n'
+        '  "limit": "integer | null (RAG에서 가져올 최대 자료/기사 개수, 언급 없으면 null)",\n'
+        '  "keyword": "string | null",\n'
+        '  "llm_rule": "string | null"\n'
+        "}\n\n"
+        f"컨텍스트: {json.dumps(context or {}, ensure_ascii=False, default=str)[:1000]}\n"
+        f"사용자 요청: {user_text}"
+    )
+    raw = invoke_llm_with_fallback(
+        messages=[HumanMessage(content=prompt)],
+        temperature=0.0,
+        max_tokens=600,
+        prefer_local=None,
+    )
+    parsed = extract_json(raw or "") or {}
+
+    q_type = clean_str_arg(parsed.get("question_type"))
+    meta = QUIZ_TYPE_META_BY_QTYPE.get(q_type or "") or {}
+
+    raw_limit = parsed.get("limit")
+    resolved_limit: int
+    try:
+        lim_val = int(raw_limit)
+        resolved_limit = lim_val if lim_val > 0 else int(meta.get("default_limit") or default_limit)
+    except (TypeError, ValueError):
+        resolved_limit = int(meta.get("default_limit") or default_limit)
+
+    raw_choices = parsed.get("num_choices")
+    try:
+        num_choices = int(raw_choices) if raw_choices is not None and int(raw_choices) > 0 else 5
+    except (TypeError, ValueError):
+        num_choices = 5
+
+    raw_correct = parsed.get("num_correct")
+    try:
+        num_correct = int(raw_correct) if raw_correct is not None and int(raw_correct) > 0 else 1
+    except (TypeError, ValueError):
+        num_correct = 1
+
+    raw_is_essay = parsed.get("is_essay")
+    if isinstance(raw_is_essay, bool):
+        is_essay = raw_is_essay
+    elif "is_essay" in meta:
+        is_essay = bool(meta["is_essay"])
+    else:
+        is_essay = q_type in ("short_answer", "essay", "fill_in_the_blank", "multi_perspective")
+
+    return {
+        "question_type": q_type or meta.get("question_type"),
+        "is_essay": is_essay,
+        "num_choices": num_choices,
+        "num_correct": num_correct,
+        "limit": resolved_limit,
+        "keyword": clean_str_arg(parsed.get("keyword")),
+        "llm_rule": clean_str_arg(parsed.get("llm_rule")),
+    }
+
+
 def _tokenize_hangul_alnum(text: str) -> List[str]:
     return re.findall(r"[가-힣a-z0-9_]+", (text or "").lower())
 
@@ -279,6 +500,10 @@ def route_quiz_tool(
 
     merged = unwrap_tool_args(parsed)
     merged["tool"] = tool_name
-    if tool_name == "generate_quiz_from_sources_tool" and not clean_str_arg(merged.get("user_text")):
+    if tool_name in QUIZ_TYPE_META_BY_TOOL:
+        meta = QUIZ_TYPE_META_BY_TOOL[tool_name]
+        merged.setdefault("question_type", meta["question_type"])
+        merged.setdefault("is_essay", meta["is_essay"])
+    if not clean_str_arg(merged.get("user_text")):
         merged["user_text"] = clean_text
     return merged
