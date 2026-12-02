@@ -272,9 +272,19 @@ def _pick_essay_type_name(
     return preferred or "custom_rubric_essay"
 
 
-def _extract_json_obj(raw: Optional[str]) -> Optional[Dict[str, Any]]:
-    if not raw:
+def _extract_json_obj(raw: Any) -> Optional[Dict[str, Any]]:
+    if raw is None:
         return None
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, list):
+        raw = "\n".join(
+            (x.get("text", "") if isinstance(x, dict) else str(x))
+            for x in raw
+        )
+    elif not isinstance(raw, str):
+        raw = str(raw)
+
     cleaned = re.sub(
         r"```(?:json)?\s*|\s*```", "", raw, flags=re.IGNORECASE
     ).strip()
