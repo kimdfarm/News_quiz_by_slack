@@ -1,527 +1,926 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
 import os
 import re
-import math
-import hashlib
-from collections import Counter
-from datetime import datetime, timedelta
-import psycopg2
-from psycopg2.extras import Json
-from dotenv import load_dotenv
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
-load_dotenv()
+logger = logging.getLogger(__name__)
 
-CONTENT_SIMILARITY_THRESHOLD =0.88
+CONTENT_SIMILARITY_THRESHOLD = float(os.getenv("CONTENT_SIMILARITY_THRESHOLD", "0.88"))
+SIMILARITY_LOOKBACK_LIMIT = int(os.getenv("NEWS_SIMILARITY_LOOKBACK", "200"))
+
+SQLITE_UNIFIED_SCHEMA = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sources (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS news_issues (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    issue_title TEXT NOT NULL,
+    representative_summary TEXT,
+    category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    keywords TEXT,
+    issue_hash TEXT UNIQUE,
+    published_at TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS news_perspectives (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    issue_id INTEGER NOT NULL REFERENCES news_issues(id) ON DELETE CASCADE,
+    source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    author_name TEXT,
+    url TEXT UNIQUE NOT NULL,
+    summary_facts TEXT,
+    author_opinion TEXT,
+    stance_type TEXT DEFAULT 'neutral',
+    raw_content TEXT,
+    content_hash TEXT,
+    thumbnail_url TEXT,
+    processing_status TEXT DEFAULT 'completed',
+    model_version TEXT,
+    metadata TEXT,
+    published_at TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_news_issues_published_at
+    ON news_issues(published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_news_issues_category_id
+    ON news_issues(category_id);
+CREATE INDEX IF NOT EXISTS idx_news_perspectives_issue_id
+    ON news_perspectives(issue_id);
+CREATE INDEX IF NOT EXISTS idx_news_perspectives_source_id
+    ON news_perspectives(source_id);
+CREATE INDEX IF NOT EXISTS idx_news_perspectives_content_hash
+    ON news_perspectives(content_hash);
+CREATE INDEX IF NOT EXISTS idx_news_perspectives_published_at
+    ON news_perspectives(published_at DESC);
+"""
+
+POSTGRES_UNIFIED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS categories (
+    id SERIAL PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sources (
+    id SERIAL PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS news_issues (
+    id SERIAL PRIMARY KEY,
+    issue_title TEXT NOT NULL,
+    representative_summary TEXT,
+    category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    keywords TEXT,
+    issue_hash TEXT UNIQUE,
+    published_at TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS news_perspectives (
+    id SERIAL PRIMARY KEY,
+    issue_id INTEGER NOT NULL REFERENCES news_issues(id) ON DELETE CASCADE,
+    source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    author_name TEXT,
+    url TEXT UNIQUE NOT NULL,
+    summary_facts TEXT,
+    author_opinion TEXT,
+    stance_type TEXT DEFAULT 'neutral',
+    raw_content TEXT,
+    content_hash TEXT,
+    thumbnail_url TEXT,
+    processing_status TEXT DEFAULT 'completed',
+    model_version TEXT,
+    metadata TEXT,
+    published_at TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_news_issues_published_at
+    ON news_issues(published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_news_issues_category_id
+    ON news_issues(category_id);
+CREATE INDEX IF NOT EXISTS idx_news_perspectives_issue_id
+    ON news_perspectives(issue_id);
+CREATE INDEX IF NOT EXISTS idx_news_perspectives_source_id
+    ON news_perspectives(source_id);
+CREATE INDEX IF NOT EXISTS idx_news_perspectives_content_hash
+    ON news_perspectives(content_hash);
+CREATE INDEX IF NOT EXISTS idx_news_perspectives_published_at
+    ON news_perspectives(published_at DESC);
+"""
 
 
-def get_db_connection():
-    """PostgreSQL 데이터베이스 연결을 생성하고 반환합니다."""
-    return psycopg2.connect(os.getenv("DATABASE_URL"))
+# ---------------------------------------------------------------------------
+# 문자열 / 해시 / JSON / 유사도 유틸리티
+# ---------------------------------------------------------------------------
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
-def _should_use_sqlite_for_init() -> bool:
-    db_url = (os.getenv("DATABASE_URL") or "").strip()
-    try:
-        from NEWS.crawler.news.storage_mode_config import (
-            get_persisted_storage_mode,
-            normalize_storage_mode,
-        )
-    except ImportError:
-        try:
-            from NEWS.crawler.news.storage_mode_config import (
-                get_persisted_storage_mode,
-                normalize_storage_mode,
-            )
-        except ImportError:
-            return not db_url
-
-    env_mode = normalize_storage_mode(os.getenv("STORAGE_MODE") or os.getenv("NEWS_STORAGE_MODE"))
-    if env_mode == "sqlite":
-        return True
-    if env_mode == "postgres":
-        return False
-
-    persisted = get_persisted_storage_mode()
-    if persisted == "sqlite":
-        return True
-    return not db_url
-
-
-def _init_sqlite_fallback() -> str:
-    try:
-        from sqlite_store import init_sqlite_db
-    except ImportError:
-        from NEWS.crawler.sqlite_store import init_sqlite_db
-    return init_sqlite_db()
-
-
-def init_db():
-    """
-    이슈 중심 정규화 스키마 초기화:
-    SQLite 모드(또는 DATABASE_URL 미설정)면 구조만 있는 .sqlite 파일을 생성하고,
-    PostgreSQL 모드면 기존 PostgreSQL 스키마를 초기화합니다.
-    """
-    if _should_use_sqlite_for_init():
-        return _init_sqlite_fallback()
-
-    conn = get_db_connection()
-    cur = conn.cursor()
-
-    try:
-        cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-        conn.commit()
-    except Exception as e:
-        conn.rollback()
-        print(f"pgvector 확장 로드 스킵 (기본 해시/비교기 매칭으로 동작): {e}")
-
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS categories (
-            id SERIAL PRIMARY KEY,
-            name TEXT UNIQUE NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS sources (
-            id SERIAL PRIMARY KEY,
-            name TEXT UNIQUE NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS news_issues (
-            id SERIAL PRIMARY KEY,
-            issue_title TEXT NOT NULL,
-            representative_summary TEXT,
-            category_id INT REFERENCES categories(id) ON DELETE SET NULL,
-            keywords TEXT[],
-            issue_hash VARCHAR(64) UNIQUE,
-            published_at TIMESTAMP,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE TABLE IF NOT EXISTS news_perspectives (
-            id SERIAL PRIMARY KEY,
-            issue_id INT REFERENCES news_issues(id) ON DELETE CASCADE,
-            source_id INT REFERENCES sources(id) ON DELETE SET NULL,
-
-            title TEXT NOT NULL,
-            author_name TEXT,
-            url TEXT UNIQUE NOT NULL,
-
-            summary_facts TEXT,
-            author_opinion TEXT,
-            stance_type VARCHAR(20) DEFAULT '중립',
-
-            raw_content TEXT,
-            content_hash VARCHAR(64),
-            thumbnail_url TEXT,
-
-            processing_status VARCHAR(20) DEFAULT 'COMPLETED',
-            model_version VARCHAR(50),
-            metadata JSONB,
-
-            published_at TIMESTAMP,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_issues_published_at ON news_issues(published_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_issues_category_id ON news_issues(category_id);
-        CREATE INDEX IF NOT EXISTS idx_perspectives_issue_id ON news_perspectives(issue_id);
-        CREATE INDEX IF NOT EXISTS idx_perspectives_source_id ON news_perspectives(source_id);
-        CREATE INDEX IF NOT EXISTS idx_perspectives_content_hash ON news_perspectives(content_hash);
-        CREATE INDEX IF NOT EXISTS idx_perspectives_published_at ON news_perspectives(published_at DESC);
-    """)
-    conn.commit()
-    cur.close()
-    conn.close()
-    return None
-
-def normalize_text_for_comparison(text: str) -> str:
-    """비교기(해시/유사도)용 텍스트 정규화: 공백·기호·메타 문구 정리."""
+def _normalize_text(text: Optional[str]) -> str:
     if not text:
         return ""
-    cleaned = re.sub(r"\[RSS 요약\]|\[본문\]|\[\.\.\.중략\.\.\.\]", " ", text)
-    cleaned = re.sub(r"[^\w\s가-힣a-zA-Z0-9]", " ", cleaned.lower())
-    return re.sub(r"\s+", " ", cleaned).strip()
+    return re.sub(r"\s+", " ", text).strip().lower()
 
 
-def generate_content_hash(content: str) -> str:
-    """정규화된 기사 원문 텍스트 기반으로 SHA-256 해시값을 생성합니다."""
-    norm = normalize_text_for_comparison(content) or (content or "").strip()
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+def _compute_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _tokenize_for_similarity(text: str) -> list:
-    norm = normalize_text_for_comparison(text)
-    words = [w for w in norm.split() if len(w) >= 2]
-    # 한글/영문 문자 2-gram도 함께 넣어 띄어쓰기 차이에 강건하게 만듦
+def generate_content_hash(*parts: Optional[str]) -> str:
+    combined = " ".join(part.strip() for part in parts if part and part.strip())
+    return _compute_sha256(_normalize_text(combined))
+
+
+def generate_issue_hash(*parts: Optional[str]) -> str:
+    combined = " ".join(part.strip() for part in parts if part and part.strip())
+    return _compute_sha256(_normalize_text(combined))
+
+
+def _serialize_keywords(keywords: Any) -> str:
+    if isinstance(keywords, list):
+        items = [str(k).strip() for k in keywords if k is not None and str(k).strip()]
+    elif isinstance(keywords, str):
+        s = keywords.strip()
+        if not s:
+            items = []
+        else:
+            try:
+                parsed = json.loads(s)
+                items = (
+                    [str(k).strip() for k in parsed if str(k).strip()]
+                    if isinstance(parsed, list)
+                    else [x.strip() for x in s.split(",") if x.strip()]
+                )
+            except Exception:
+                items = [x.strip() for x in s.split(",") if x.strip()]
+    else:
+        items = []
+    return json.dumps(items, ensure_ascii=False)
+
+
+def _serialize_metadata(metadata: Any) -> str:
+    if isinstance(metadata, dict):
+        return json.dumps(metadata, ensure_ascii=False)
+    if isinstance(metadata, str) and metadata.strip():
+        try:
+            parsed = json.loads(metadata)
+            if isinstance(parsed, dict):
+                return json.dumps(parsed, ensure_ascii=False)
+        except Exception:
+            pass
+    return "{}"
+
+
+def _parse_metadata(metadata: Any) -> dict[str, Any]:
+    if isinstance(metadata, dict):
+        return metadata
+    if isinstance(metadata, str) and metadata.strip():
+        try:
+            parsed = json.loads(metadata)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
+def _ngram_counter(text: str, n: int = 2) -> dict[str, int]:
+    norm = _normalize_text(text)
+    counts: dict[str, int] = {}
+    for tok in norm.split(" "):
+        if tok:
+            counts[f"w:{tok}"] = counts.get(f"w:{tok}", 0) + 1
     compact = re.sub(r"\s+", "", norm)
-    bigrams = [compact[i:i + 2] for i in range(len(compact) - 1)] if len(compact) >= 2 else []
-    return words + bigrams
+    for i in range(max(0, len(compact) - n + 1)):
+        gram = f"g:{compact[i:i+n]}"
+        counts[gram] = counts.get(gram, 0) + 1
+    return counts
 
 
-def compute_text_similarity(text_a: str, text_b: str) -> float:
-    """두 기사 내용의 코사인 유사도(0.0 ~ 1.0)를 계산합니다."""
-    tokens_a = _tokenize_for_similarity(text_a)
-    tokens_b = _tokenize_for_similarity(text_b)
-    if not tokens_a or not tokens_b:
+def _dict_cosine_similarity(a: dict[str, int], b: dict[str, int]) -> float:
+    if not a or not b:
         return 0.0
-
-    vec_a = Counter(tokens_a)
-    vec_b = Counter(tokens_b)
-
-    common_keys = set(vec_a.keys()) & set(vec_b.keys())
-    dot = sum(vec_a[k] * vec_b[k] for k in common_keys)
-    norm_a = math.sqrt(sum(v * v for v in vec_a.values()))
-    norm_b = math.sqrt(sum(v * v for v in vec_b.values()))
-
+    common = set(a.keys()) & set(b.keys())
+    if not common:
+        return 0.0
+    dot = sum(a[k] * b[k] for k in common)
+    norm_a = math.sqrt(sum(v * v for v in a.values()))
+    norm_b = math.sqrt(sum(v * v for v in b.values()))
     if norm_a == 0.0 or norm_b == 0.0:
         return 0.0
     return dot / (norm_a * norm_b)
 
 
-def compute_vector_similarity(vec_a: list, vec_b: list) -> float:
-    """선택적 임베딩 벡터 간 코사인 유사도를 계산합니다."""
-    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+def _vec_cosine_similarity(v1: Any, v2: Any) -> float:
+    if not isinstance(v1, list) or not isinstance(v2, list) or not v1 or len(v1) != len(v2):
         return 0.0
-    dot = sum(float(a) * float(b) for a, b in zip(vec_a, vec_b))
-    na = math.sqrt(sum(float(a) * float(a) for a in vec_a))
-    nb = math.sqrt(sum(float(b) * float(b) for b in vec_b))
-    if na == 0.0 or nb == 0.0:
+    dot = sum(float(x) * float(y) for x, y in zip(v1, v2))
+    n1 = math.sqrt(sum(float(x) * float(x) for x in v1))
+    n2 = math.sqrt(sum(float(y) * float(y) for y in v2))
+    if n1 == 0.0 or n2 == 0.0:
         return 0.0
-    return dot / (na * nb)
+    return dot / (n1 * n2)
 
 
-def generate_issue_hash(keywords: list, title: str) -> str:
-    """핵심 키워드 또는 제목 기준으로 이슈 해시를 생성합니다."""
-    if keywords and len(keywords) >= 2:
-        sorted_kw = "_".join(sorted([str(k).strip() for k in keywords[:3] if str(k).strip()]))
-        if sorted_kw:
-            return hashlib.sha256(sorted_kw.encode("utf-8")).hexdigest()
-    clean_title = "".join(sorted((title or "").split()[:4]))
-    return hashlib.sha256(clean_title.encode("utf-8")).hexdigest()
+def compute_text_similarity(text_a: Optional[str], text_b: Optional[str]) -> float:
+    if not text_a or not text_b:
+        return 0.0
+    return float(_dict_cosine_similarity(_ngram_counter(text_a), _ngram_counter(text_b)))
 
 
-def get_or_create_master_id(cur, table_name: str, name: str) -> int:
-    """categories 또는 sources 테이블에서 ID를 조회하고 없으면 생성 후 반환합니다."""
-    clean_name = (name or "").strip() or "미분류"
-    cur.execute(f"""
-        INSERT INTO {table_name} (name) VALUES (%s)
-        ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
-        RETURNING id;
-    """, (clean_name,))
-    return cur.fetchone()[0]
+def compute_vector_similarity(vec_a: Any, vec_b: Any) -> float:
+    return float(_vec_cosine_similarity(vec_a, vec_b))
 
 
-def _find_matching_content_group(
-    cur,
-    c_hash: str,
-    candidate_text: str,
-    candidate_embedding: list = None,
-    threshold: float = CONTENT_SIMILARITY_THRESHOLD,
-):
-    """
-    기존 DB 기사들 중 내용이 같거나 매우 유사한 레코드를 찾습니다.
-    반환: (matched_issue_id, matched_content_hash, similarity_score, match_reason) 또는 None
-    """
-    # 1. 정확 해시 일치
-    if c_hash:
-        cur.execute("""
-            SELECT issue_id, content_hash
-            FROM news_perspectives
-            WHERE content_hash = %s
-            ORDER BY id ASC
-            LIMIT 1;
-        """, (c_hash,))
-        row = cur.fetchone()
-        if row:
-            return row[0], row[1], 1.0, "exact_content_hash"
+# ---------------------------------------------------------------------------
+# 커서 / 행 추출 헬퍼
+# ---------------------------------------------------------------------------
 
-    # 2. 최근 기사 본문/요약 비교기를 통한 유사도 매칭
-    if not candidate_text or len(candidate_text.strip()) < 20:
+def _safe_fetchone(cur: Any) -> Optional[Any]:
+    if cur is None:
         return None
-
-    cur.execute("""
-        SELECT
-            p.issue_id,
-            p.content_hash,
-            COALESCE(NULLIF(p.raw_content, ''), NULLIF(p.summary_facts, ''), i.representative_summary, p.title) AS ref_text,
-            p.metadata
-        FROM news_perspectives p
-        LEFT JOIN news_issues i ON i.id = p.issue_id
-        ORDER BY p.id DESC
-        LIMIT 200;
-    """)
-    candidates = cur.fetchall()
-
-    best_match = None
-    best_score = 0.0
-
-    for issue_id, ref_hash, ref_text, meta in candidates:
-        if not ref_text:
-            continue
-        score = compute_text_similarity(candidate_text, ref_text)
-
-        # 메타데이터에 저장된 임베딩이 둘 다 있으면 임베딩 유사도도 반영
-        if candidate_embedding and isinstance(meta, dict):
-            ref_emb = meta.get("embedding")
-            if isinstance(ref_emb, list) and ref_emb:
-                emb_score = compute_vector_similarity(candidate_embedding, ref_emb)
-                score = max(score, emb_score)
-
-        if score >= threshold and score > best_score:
-            best_score = score
-            best_match = (issue_id, ref_hash, round(score, 4), f"comparator_sim>={threshold}")
-
-    return best_match
+    fetchone_fn = getattr(cur, "fetchone", None)
+    if not callable(fetchone_fn):
+        return None
+    return fetchone_fn()
 
 
-def clean_old_news():
-    """7일 경과 이슈 및 관점 데이터를 정리합니다."""
-    conn = get_db_connection()
-    cur = conn.cursor()
-    week_ago = datetime.now() - timedelta(days=7)
-
-    cur.execute(
-        "DELETE FROM news_issues WHERE published_at < %s OR created_at < %s;",
-        (week_ago, week_ago),
-    )
-    cur.execute(
-        "DELETE FROM news_perspectives WHERE published_at < %s OR created_at < %s;",
-        (week_ago, week_ago),
-    )
-
-    conn.commit()
-    cur.close()
-    conn.close()
-
-
-def compact_old_raw_contents(days: int = 2):
-    """완료된 지 일정 일수가 지난 기사의 원문(raw_content)을 비워 용량을 절약합니다."""
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cutoff = datetime.now() - timedelta(days=days)
-
-    cur.execute("""
-        UPDATE news_perspectives
-        SET raw_content = NULL
-        WHERE processing_status = 'COMPLETED'
-          AND created_at < %s
-          AND raw_content IS NOT NULL;
-    """, (cutoff,))
-    conn.commit()
-    cur.close()
-    conn.close()
-
-
-def save_news_article(data: dict):
-    """
-    기사 내용이 중복이면(해시 일치 또는 비교기 유사도 초과):
-    - 기사 내용(news_issues 신규 생성 및 raw_content 중복 저장)은 추가하지 않음
-    - 기자 정보/의견(author_name, author_opinion, stance_type, url)만 news_perspectives에 추가/연계
-    """
-    conn = get_db_connection()
-    cur = conn.cursor()
-
-    raw = data.get("raw_content", "") or ""
-    summary_facts = (data.get("summary_facts") or "").strip()
-    comparison_text = raw.strip() if len(raw.strip()) >= 30 else summary_facts
-    c_hash = generate_content_hash(comparison_text) if comparison_text else None
-    candidate_embedding = data.get("embedding") or (data.get("metadata") or {}).get("embedding")
-
-    keywords = data.get("keywords", []) or []
-    title = (data.get("title") or "제목 없음").strip()
-    published_at = data.get("published_at") or datetime.now()
-    author_name = (data.get("author_name") or "기자 미상").strip()
-    author_opinion = (data.get("author_opinion") or "").strip()
-    stance_type = (data.get("stance_type") or "중립").strip()
-    url = (data.get("url") or "").strip()
-
+def _extract_col(row: Any, key: str, index: int = 0) -> Any:
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return row.get(key)
     try:
-        category_id = get_or_create_master_id(cur, "categories", data.get("category", "종합"))
-        source_id = get_or_create_master_id(cur, "sources", data.get("source", "기타언론"))
+        return row[key]
+    except (KeyError, TypeError):
+        try:
+            return row[index]
+        except (IndexError, TypeError):
+            return None
 
-        matched = _find_matching_content_group(
-            cur=cur,
-            c_hash=c_hash,
-            candidate_text=comparison_text,
-            candidate_embedding=candidate_embedding,
+
+def _extract_id(row: Any) -> Optional[int]:
+    val = _extract_col(row, "id", 0)
+    if val is None:
+        return None
+    return int(val)
+
+
+# ---------------------------------------------------------------------------
+# UnifiedDatabase
+# ---------------------------------------------------------------------------
+
+class UnifiedDatabase:
+    """sqlite_store와 동일한 스키마·동작을 제공하는 통합 DB 매니저 (SQLite / PostgreSQL)."""
+
+    def __init__(
+        self,
+        db_url: Optional[str] = None,
+        sqlite_path: Optional[str] = None,
+    ) -> None:
+        self.db_url = (db_url or os.getenv("DATABASE_URL") or "").strip()
+        mode_env = (
+            os.getenv("NEWS_STORAGE_MODE")
+            or os.getenv("STORAGE_MODE")
+            or ""
+        ).strip().lower()
+
+        if mode_env == "sqlite" or not self.db_url:
+            self.backend = "sqlite"
+            default_sqlite = sqlite_path or os.getenv("SQLITE_DB_PATH") or "news_store.db"
+            self.sqlite_path = str(Path(default_sqlite))
+        else:
+            self.backend = "postgres"
+            self.sqlite_path = ""
+
+    def _connect_sqlite(self) -> sqlite3.Connection:
+        Path(self.sqlite_path).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.sqlite_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+
+    def _connect_postgres(self) -> Any:
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+            return psycopg.connect(self.db_url, row_factory=dict_row)
+        except ImportError:
+            import psycopg2
+            import psycopg2.extras
+            conn = psycopg2.connect(self.db_url)
+            conn.cursor_factory = psycopg2.extras.RealDictCursor
+            return conn
+
+    def _sql(self, query: str) -> str:
+        return query.replace("?", "%s") if self.backend == "postgres" else query
+
+    def _exec_fetchone(self, cur: Any, query: str, params: tuple[Any, ...] = ()) -> Optional[Any]:
+        cur.execute(self._sql(query), params)
+        return _safe_fetchone(cur)
+
+    def init_db(self) -> None:
+        if self.backend == "sqlite":
+            conn = self._connect_sqlite()
+            try:
+                conn.executescript(SQLITE_UNIFIED_SCHEMA)
+                conn.commit()
+            finally:
+                conn.close()
+        else:
+            conn = self._connect_postgres()
+            try:
+                with conn.cursor() as cur:
+                    for stmt in [s.strip() for s in POSTGRES_UNIFIED_SCHEMA.split(";") if s.strip()]:
+                        cur.execute(stmt)
+                conn.commit()
+            finally:
+                conn.close()
+
+    def _get_or_create_category(self, cur: Any, name: Optional[str]) -> Optional[int]:
+        clean = (name or "").strip()
+        if not clean:
+            return None
+        row = self._exec_fetchone(cur, "SELECT id FROM categories WHERE name = ?", (clean,))
+        existing_id = _extract_id(row)
+        if existing_id is not None:
+            return existing_id
+
+        if self.backend == "sqlite":
+            cur.execute("INSERT OR IGNORE INTO categories (name) VALUES (?)", (clean,))
+        else:
+            cur.execute("INSERT INTO categories (name) VALUES (%s) ON CONFLICT (name) DO NOTHING", (clean,))
+
+        row = self._exec_fetchone(cur, "SELECT id FROM categories WHERE name = ?", (clean,))
+        return _extract_id(row)
+
+    def _get_or_create_source(self, cur: Any, name: Optional[str]) -> Optional[int]:
+        clean = (name or "").strip()
+        if not clean:
+            return None
+        row = self._exec_fetchone(cur, "SELECT id FROM sources WHERE name = ?", (clean,))
+        existing_id = _extract_id(row)
+        if existing_id is not None:
+            return existing_id
+
+        if self.backend == "sqlite":
+            cur.execute("INSERT OR IGNORE INTO sources (name) VALUES (?)", (clean,))
+        else:
+            cur.execute("INSERT INTO sources (name) VALUES (%s) ON CONFLICT (name) DO NOTHING", (clean,))
+
+        row = self._exec_fetchone(cur, "SELECT id FROM sources WHERE name = ?", (clean,))
+        return _extract_id(row)
+
+    def _find_matching_content_group(
+        self,
+        cur: Any,
+        content_hash: str,
+        compare_text: str,
+        new_embedding: Any = None,
+    ) -> Optional[int]:
+        if content_hash:
+            row = self._exec_fetchone(
+                cur,
+                "SELECT issue_id FROM news_perspectives "
+                "WHERE content_hash = ? AND issue_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (content_hash,),
+            )
+            matched = _extract_col(row, "issue_id", 0)
+            if matched is not None:
+                return int(matched)
+
+        target_ngrams = _ngram_counter(compare_text)
+        if not target_ngrams and not isinstance(new_embedding, list):
+            return None
+
+        cur.execute(
+            self._sql(
+                """
+                SELECT p.issue_id, p.title, p.summary_facts, p.raw_content, p.metadata,
+                       i.issue_title, i.representative_summary
+                FROM news_perspectives p
+                LEFT JOIN news_issues i ON p.issue_id = i.id
+                WHERE p.issue_id IS NOT NULL
+                ORDER BY p.id DESC
+                LIMIT ?
+                """
+            ),
+            (SIMILARITY_LOOKBACK_LIMIT,),
+        )
+        recent_rows = cur.fetchall() or []
+
+        best_score = 0.0
+        best_issue_id: Optional[int] = None
+
+        for r in recent_rows:
+            issue_id = _extract_col(r, "issue_id", 0)
+            if issue_id is None:
+                continue
+            cand_text = " ".join(
+                filter(
+                    None,
+                    [
+                        _extract_col(r, "issue_title", 5),
+                        _extract_col(r, "representative_summary", 6),
+                        _extract_col(r, "title", 1),
+                        _extract_col(r, "summary_facts", 2),
+                        _extract_col(r, "raw_content", 3),
+                    ],
+                )
+            )
+            score = _dict_cosine_similarity(target_ngrams, _ngram_counter(cand_text))
+
+            meta = _parse_metadata(_extract_col(r, "metadata", 4))
+            cand_emb = meta.get("embedding")
+            if isinstance(new_embedding, list) and isinstance(cand_emb, list):
+                score = max(score, _vec_cosine_similarity(new_embedding, cand_emb))
+
+            if score >= CONTENT_SIMILARITY_THRESHOLD and score > best_score:
+                best_score = score
+                best_issue_id = int(issue_id)
+
+        return best_issue_id
+
+    def _update_issue_metadata(
+        self,
+        cur: Any,
+        issue_id: int,
+        now: str,
+        category_id: Optional[int],
+        summary: str,
+        keywords_json: str,
+    ) -> None:
+        cur.execute(
+            self._sql(
+                """
+                UPDATE news_issues
+                SET updated_at = ?,
+                    category_id = COALESCE(?, category_id),
+                    representative_summary = COALESCE(NULLIF(?, ''), representative_summary),
+                    keywords = COALESCE(NULLIF(?, '[]'), keywords)
+                WHERE id = ?
+                """
+            ),
+            (now, category_id, summary, keywords_json, issue_id),
         )
 
-        # 1. 기사 내용이 중복인 경우 -> 기사 내용(이슈/본문) 추가 없이 기자 DB(news_perspectives)만 채우고 연계
-        if matched:
-            matched_issue_id, matched_hash, sim_score, match_reason = matched
-            effective_hash = matched_hash or c_hash
+    def _insert_or_resolve_issue(
+        self,
+        cur: Any,
+        issue_hash: str,
+        issue_title: str,
+        summary: str,
+        category_id: Optional[int],
+        keywords_json: str,
+        published_at: str,
+        now: str,
+    ) -> int:
+        if self.backend == "sqlite":
+            cur.execute(
+                """
+                INSERT INTO news_issues (
+                    issue_title, representative_summary, category_id, keywords,
+                    issue_hash, published_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (issue_title, summary, category_id, keywords_json, issue_hash, published_at, now, now),
+            )
+            if cur.lastrowid is None:
+                raise RuntimeError("SQLite news_issues lastrowid가 None입니다.")
+            return int(cur.lastrowid)
 
-            cur.execute("""
-                UPDATE news_issues
-                SET updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s;
-            """, (matched_issue_id,))
-
-            if url:
-                cur.execute("""
-                    SELECT id, author_opinion, author_name
-                    FROM news_perspectives
-                    WHERE url = %s
-                       OR (issue_id = %s AND source_id = %s AND author_name = %s AND content_hash = %s)
-                    LIMIT 1;
-                """, (url, matched_issue_id, source_id, author_name, effective_hash))
-                existing_persp = cur.fetchone()
-
-                if existing_persp:
-                    persp_id, existing_opinion, existing_author = existing_persp
-                    new_author = author_name if (author_name and author_name != "기자 미상") else existing_author
-                    new_opinion = author_opinion if author_opinion else (existing_opinion or "")
-                    cur.execute("""
-                        UPDATE news_perspectives
-                        SET issue_id = %s,
-                            source_id = COALESCE(%s, source_id),
-                            author_name = %s,
-                            author_opinion = %s,
-                            stance_type = %s
-                        WHERE id = %s;
-                    """, (matched_issue_id, source_id, new_author, new_opinion, stance_type, persp_id))
-                else:
-                    merged_meta = dict(data.get("metadata") or {})
-                    merged_meta.update({
-                        "dedup_action": "linked_journalist_only_duplicate_content",
-                        "match_reason": match_reason,
-                        "similarity_score": sim_score,
-                    })
-                    # 본문 중복 방지를 위해 raw_content는 NULL로 두고 기존 이슈/해시와 연계
-                    cur.execute("""
-                        INSERT INTO news_perspectives (
-                            issue_id, source_id, title, author_name, url,
-                            summary_facts, author_opinion, stance_type,
-                            raw_content, content_hash, thumbnail_url,
-                            processing_status, model_version, metadata, published_at
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NULL, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (url) DO UPDATE SET
-                            issue_id = EXCLUDED.issue_id,
-                            author_name = CASE
-                                WHEN EXCLUDED.author_name <> '기자 미상' THEN EXCLUDED.author_name
-                                ELSE news_perspectives.author_name
-                            END,
-                            author_opinion = CASE
-                                WHEN EXCLUDED.author_opinion <> '' THEN EXCLUDED.author_opinion
-                                ELSE news_perspectives.author_opinion
-                            END,
-                            stance_type = EXCLUDED.stance_type,
-                            metadata = news_perspectives.metadata || EXCLUDED.metadata;
-                    """, (
-                        matched_issue_id,
-                        source_id,
-                        title,
-                        author_name,
-                        url,
-                        summary_facts or None,
-                        author_opinion,
-                        stance_type,
-                        effective_hash,
-                        data.get("thumbnail_url", ""),
-                        "COMPLETED",
-                        data.get("model_version", "groq:openai/gpt-oss-120b"),
-                        Json(merged_meta),
-                        published_at,
-                    ))
-
-            conn.commit()
-            return
-
-        # 2. 새로운 기사 내용인 경우 -> 이슈 마스터 및 기자 관점 최초 적재
-        i_hash = generate_issue_hash(keywords, title)
-        cur.execute("""
+        row = self._exec_fetchone(
+            cur,
+            """
             INSERT INTO news_issues (
-                issue_title, representative_summary, category_id, keywords, issue_hash, published_at
-            ) VALUES (%s, %s, %s, %s, %s, %s)
+                issue_title, representative_summary, category_id, keywords,
+                issue_hash, published_at, created_at, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (issue_hash) DO UPDATE
-                SET updated_at = CURRENT_TIMESTAMP,
-                    representative_summary = COALESCE(news_issues.representative_summary, EXCLUDED.representative_summary)
-            RETURNING id;
-        """, (
-            title,
-            summary_facts or None,
-            category_id,
-            keywords,
-            i_hash,
-            published_at,
-        ))
-        issue_id = cur.fetchone()[0]
+            SET updated_at = EXCLUDED.updated_at
+            RETURNING id
+            """,
+            (issue_title, summary, category_id, keywords_json, issue_hash, published_at, now, now),
+        )
+        issue_id = _extract_id(row)
+        if issue_id is None:
+            fallback = self._exec_fetchone(
+                cur,
+                "SELECT id FROM news_issues WHERE issue_hash = %s",
+                (issue_hash,),
+            )
+            issue_id = _extract_id(fallback)
+        if issue_id is None:
+            raise RuntimeError(f"news_issues ID를 조회할 수 없습니다 (issue_hash={issue_hash})")
+        return issue_id
 
-        cur.execute("""
-            INSERT INTO news_perspectives (
-                issue_id, source_id, title, author_name, url,
-                summary_facts, author_opinion, stance_type,
-                raw_content, content_hash, thumbnail_url,
-                processing_status, model_version, metadata, published_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (url) DO UPDATE SET
-                issue_id = EXCLUDED.issue_id,
-                author_name = CASE
-                    WHEN EXCLUDED.author_name <> '기자 미상' THEN EXCLUDED.author_name
-                    ELSE news_perspectives.author_name
-                END,
-                author_opinion = CASE
-                    WHEN EXCLUDED.author_opinion <> '' THEN EXCLUDED.author_opinion
-                    ELSE news_perspectives.author_opinion
-                END,
-                stance_type = EXCLUDED.stance_type;
-        """, (
+    def _insert_perspective(
+        self,
+        cur: Any,
+        issue_id: int,
+        source_id: Optional[int],
+        title: str,
+        author_name: Optional[str],
+        url: str,
+        summary: str,
+        author_opinion: Optional[str],
+        stance_type: str,
+        raw_content: Any,
+        content_hash: str,
+        thumbnail_url: Optional[str],
+        processing_status: str,
+        model_version: Optional[str],
+        metadata_json: str,
+        published_at: str,
+        now: str,
+    ) -> int:
+        params = (
             issue_id,
             source_id,
             title,
             author_name,
             url,
-            summary_facts or None,
+            summary,
             author_opinion,
             stance_type,
-            raw.strip() or None,
-            c_hash,
-            data.get("thumbnail_url", ""),
-            "COMPLETED",
-            data.get("model_version", "groq:openai/gpt-oss-120b"),
-            Json(data.get("metadata", {})),
+            raw_content,
+            content_hash,
+            thumbnail_url,
+            processing_status,
+            model_version,
+            metadata_json,
             published_at,
-        ))
-
-        conn.commit()
-    except Exception as e:
-        conn.rollback()
-        print(f"이슈 및 기자 관점 저장 실패: {e}")
-        raise
-    finally:
-        cur.close()
-        conn.close()
-
-def url_exists(url: str) -> bool:
-    """이미 news_perspectives에 적재된 기사 URL인지 확인합니다."""
-    clean_url = (url or "").strip()
-    if not clean_url:
-        return False
-
-    conn = get_db_connection()
-    cur = conn.cursor()
-    try:
-        cur.execute(
-            "SELECT 1 FROM news_perspectives WHERE url = %s LIMIT 1;",
-            (clean_url,),
+            now,
         )
-        return cur.fetchone() is not None
+        if self.backend == "sqlite":
+            cur.execute(
+                """
+                INSERT INTO news_perspectives (
+                    issue_id, source_id, title, author_name, url,
+                    summary_facts, author_opinion, stance_type, raw_content,
+                    content_hash, thumbnail_url, processing_status, model_version,
+                    metadata, published_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                params,
+            )
+            if cur.lastrowid is None:
+                raise RuntimeError("SQLite news_perspectives lastrowid가 None입니다.")
+            return int(cur.lastrowid)
+
+        row = self._exec_fetchone(
+            cur,
+            """
+            INSERT INTO news_perspectives (
+                issue_id, source_id, title, author_name, url,
+                summary_facts, author_opinion, stance_type, raw_content,
+                content_hash, thumbnail_url, processing_status, model_version,
+                metadata, published_at, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+            """,
+            params,
+        )
+        perspective_id = _extract_id(row)
+        if perspective_id is None:
+            fallback = self._exec_fetchone(
+                cur,
+                "SELECT id FROM news_perspectives WHERE url = %s",
+                (url,),
+            )
+            perspective_id = _extract_id(fallback)
+        if perspective_id is None:
+            raise RuntimeError(f"news_perspectives ID를 조회할 수 없습니다 (url={url})")
+        return perspective_id
+
+    def save_news_article(self, article: dict[str, Any]) -> dict[str, Any]:
+        self.init_db()
+        now = _now_iso()
+
+        title = (article.get("title") or "").strip() or "제목 없음"
+        url = (article.get("url") or "").strip() or f"local://article/{_compute_sha256(title + now)}"
+
+        issue_title = (article.get("issue_title") or title).strip()
+        summary = (
+            article.get("summary_facts")
+            or article.get("representative_summary")
+            or article.get("summary")
+            or ""
+        ).strip()
+        author_name = (article.get("author_name") or "").strip() or None
+        author_opinion = (article.get("author_opinion") or "").strip() or None
+        stance_type = (article.get("stance_type") or "neutral").strip() or "neutral"
+        raw_content = (
+            article.get("raw_content")
+            if article.get("raw_content") is not None
+            else article.get("content")
+        )
+        thumbnail_url = (article.get("thumbnail_url") or "").strip() or None
+        processing_status = (article.get("processing_status") or "completed").strip() or "completed"
+        model_version = (article.get("model_version") or "").strip() or None
+        published_at = article.get("published_at") or now
+
+        meta = _parse_metadata(article.get("metadata"))
+        keywords_json = _serialize_keywords(article.get("keywords") or meta.get("keywords"))
+        metadata_json = _serialize_metadata(meta)
+
+        compare_text = " ".join(filter(None, [issue_title, title, summary, raw_content or ""]))
+        content_hash = article.get("content_hash") or generate_content_hash(compare_text)
+        issue_hash = article.get("issue_hash") or generate_issue_hash(issue_title or summary or url)
+
+        conn = self._connect_sqlite() if self.backend == "sqlite" else self._connect_postgres()
+        try:
+            cur = conn.cursor()
+            category_id = self._get_or_create_category(cur, article.get("category") or meta.get("category"))
+            source_id = self._get_or_create_source(cur, article.get("source") or meta.get("source"))
+
+            existing_p = self._exec_fetchone(
+                cur,
+                "SELECT id, issue_id FROM news_perspectives WHERE url = ?",
+                (url,),
+            )
+            existing_pid = _extract_id(existing_p)
+            existing_issue_id = _extract_col(existing_p, "issue_id", 1)
+
+            if existing_pid is not None and existing_issue_id is not None:
+                issue_id = int(existing_issue_id)
+                self._update_issue_metadata(cur, issue_id, now, category_id, summary, keywords_json)
+                cur.execute(
+                    self._sql(
+                        """
+                        UPDATE news_perspectives
+                        SET issue_id = ?,
+                            source_id = COALESCE(?, source_id),
+                            title = ?,
+                            author_name = COALESCE(?, author_name),
+                            summary_facts = COALESCE(NULLIF(?, ''), summary_facts),
+                            author_opinion = COALESCE(?, author_opinion),
+                            stance_type = COALESCE(?, stance_type),
+                            raw_content = COALESCE(?, raw_content),
+                            content_hash = ?,
+                            thumbnail_url = COALESCE(?, thumbnail_url),
+                            processing_status = ?,
+                            model_version = COALESCE(?, model_version),
+                            metadata = ?,
+                            published_at = COALESCE(?, published_at)
+                        WHERE id = ?
+                        """
+                    ),
+                    (
+                        issue_id,
+                        source_id,
+                        title,
+                        author_name,
+                        summary,
+                        author_opinion,
+                        stance_type,
+                        raw_content,
+                        content_hash,
+                        thumbnail_url,
+                        processing_status,
+                        model_version,
+                        metadata_json,
+                        published_at,
+                        existing_pid,
+                    ),
+                )
+                conn.commit()
+                return {"issue_id": issue_id, "perspective_id": existing_pid, "merged": True}
+
+            issue_row = self._exec_fetchone(
+                cur,
+                "SELECT id FROM news_issues WHERE issue_hash = ?",
+                (issue_hash,),
+            )
+            matched_issue_id = _extract_id(issue_row)
+
+            if matched_issue_id is None:
+                matched_issue_id = self._find_matching_content_group(
+                    cur=cur,
+                    content_hash=content_hash,
+                    compare_text=compare_text,
+                    new_embedding=meta.get("embedding"),
+                )
+
+            merged = matched_issue_id is not None
+
+            if matched_issue_id is not None:
+                issue_id = matched_issue_id
+                self._update_issue_metadata(cur, issue_id, now, category_id, summary, keywords_json)
+            else:
+                issue_id = self._insert_or_resolve_issue(
+                    cur=cur,
+                    issue_hash=issue_hash,
+                    issue_title=issue_title,
+                    summary=summary,
+                    category_id=category_id,
+                    keywords_json=keywords_json,
+                    published_at=published_at,
+                    now=now,
+                )
+
+            perspective_id = self._insert_perspective(
+                cur=cur,
+                issue_id=issue_id,
+                source_id=source_id,
+                title=title,
+                author_name=author_name,
+                url=url,
+                summary=summary,
+                author_opinion=author_opinion,
+                stance_type=stance_type,
+                raw_content=raw_content,
+                content_hash=content_hash,
+                thumbnail_url=thumbnail_url,
+                processing_status=processing_status,
+                model_version=model_version,
+                metadata_json=metadata_json,
+                published_at=published_at,
+                now=now,
+            )
+
+            conn.commit()
+            return {"issue_id": issue_id, "perspective_id": perspective_id, "merged": merged}
+        except Exception:
+            rollback_fn = getattr(conn, "rollback", None)
+            if callable(rollback_fn):
+                try:
+                    rollback_fn()
+                except Exception:
+                    pass
+            raise
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 모듈 레벨 팩토리 & Neon 초기화 유틸리티
+# ---------------------------------------------------------------------------
+
+_DEFAULT_DB_INSTANCE: Optional[UnifiedDatabase] = None
+
+
+def get_unified_db(
+    db_url: Optional[str] = None,
+    sqlite_path: Optional[str] = None,
+) -> UnifiedDatabase:
+    global _DEFAULT_DB_INSTANCE
+    if db_url is not None or sqlite_path is not None:
+        return UnifiedDatabase(db_url=db_url, sqlite_path=sqlite_path)
+    if _DEFAULT_DB_INSTANCE is None:
+        _DEFAULT_DB_INSTANCE = UnifiedDatabase()
+    return _DEFAULT_DB_INSTANCE
+
+
+def get_db_connection(
+    db_url: Optional[str] = None,
+    sqlite_path: Optional[str] = None,
+) -> Any:
+    db = get_unified_db(db_url=db_url, sqlite_path=sqlite_path)
+    if db.backend == "sqlite":
+        return db._connect_sqlite()
+    return db._connect_postgres()
+
+
+def init_db(
+    db_url: Optional[str] = None,
+    sqlite_path: Optional[str] = None,
+) -> None:
+    get_unified_db(db_url=db_url, sqlite_path=sqlite_path).init_db()
+
+
+def save_news_article(article: dict[str, Any]) -> dict[str, Any]:
+    return get_unified_db().save_news_article(article)
+
+
+def _normalize_neon_db_url(db_url: str) -> str:
+    cleaned = db_url.strip()
+    if not cleaned:
+        return cleaned
+    parsed = urlparse(cleaned)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    if "sslmode" not in qs:
+        qs["sslmode"] = ["require"]
+        new_query = urlencode(qs, doseq=True)
+        cleaned = urlunparse(parsed._replace(query=new_query))
+    return cleaned
+
+
+def reset_neon_tables(db_url: str) -> None:
+    target_url = _normalize_neon_db_url(db_url)
+    if not target_url:
+        raise ValueError("DATABASE_URL이 비어 있습니다.")
+
+    drop_sql = """
+        DO $$
+        DECLARE
+            r RECORD;
+        BEGIN
+            FOR r IN (
+                SELECT tablename
+                FROM pg_tables
+                WHERE schemaname = 'public'
+            ) LOOP
+                EXECUTE format('DROP TABLE IF EXISTS public.%I CASCADE', r.tablename);
+            END LOOP;
+        END $$;
+    """
+
+    try:
+        import psycopg
+        with psycopg.connect(target_url, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(drop_sql)
+    except ImportError:
+        import psycopg2
+        conn = psycopg2.connect(target_url)
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                cur.execute(drop_sql)
+        finally:
+            conn.close()
+
+
+def rebuild_neon_with_unified_db(
+    db_url: Optional[str] = None,
+    reset_existing: bool = True,
+) -> dict[str, Any]:
+    resolved_url = _normalize_neon_db_url(db_url or os.getenv("DATABASE_URL") or "")
+    if not resolved_url:
+        raise RuntimeError("DATABASE_URL 환경변수 또는 인자가 필요합니다.")
+
+    if reset_existing:
+        reset_neon_tables(resolved_url)
+
+    db = UnifiedDatabase(db_url=resolved_url)
+    db.backend = "postgres"
+    db.db_url = resolved_url
+    db.init_db()
+
+    conn = db._connect_postgres()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT tablename
+                FROM pg_tables
+                WHERE schemaname = 'public'
+                ORDER BY tablename
+                """
+            )
+            rows = cur.fetchall() or []
+            tables = [
+                str(val)
+                for r in rows
+                if (val := _extract_col(r, "tablename", 0)) is not None
+            ]
     finally:
-        cur.close()
         conn.close()
+
+    return {
+        "backend": db.backend,
+        "tables": tables,
+    }
 
 
 if __name__ == "__main__":
-    if _should_use_sqlite_for_init():
-        print("=== SQLite 스키마 초기화 시작 ===")
-        try:
-            created_path = init_db()
-            print(f"=== SQLite 파일 및 테이블 구조 생성 완료: {created_path} ===")
-        except Exception as e:
-            print(f"=== SQLite 초기화 실패: {e} ===")
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+
+    neon_url = os.getenv("DATABASE_URL", "").strip()
+    if not neon_url:
+        print("[오류] DATABASE_URL이 설정되지 않았습니다. 환경변수 또는 .env를 확인하세요.")
     else:
-        print("=== 🚀 Neon PostgreSQL 데이터베이스 초기화 시작 ===")
-        try:
-            init_db()
-            print("=== ✨ 데이터베이스 스키마(테이블 및 인덱스) 생성 완료! ===")
-        except Exception as e:
-            print(f"=== ❌ 데이터베이스 초기화 실패: {e} ===")
+        res = rebuild_neon_with_unified_db(neon_url, reset_existing=True)
+        print("[완료] Neon 초기화 및 통일 스키마 생성 성공:", res)

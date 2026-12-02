@@ -1,8 +1,19 @@
 from contextvars import ContextVar
 import json
+import os
 from typing import Any, Dict, Optional
 
-from NEWS.core.storage_backend import _resolve_sqlite_path, fetch_recent_news
+from NEWS.core.storage_backend import (
+    DEFAULT_SQLITE_PATH,
+    _resolve_sqlite_path,
+    fetch_recent_news,
+    get_active_storage_backend,
+)
+from NEWS.core.storage_state import (
+    STATE_FILE_PATH,
+    read_persisted_storage_mode,
+    write_persisted_storage_mode,
+)
 from NEWS.crawler.plan_sources_from_request import plan_sources_from_request
 from NEWS.crawler.rss_base_crawler import crawl_multiple_rss_sources
 from NEWS.crawler.schedule import plan_rss_schedule as _core_plan_rss_schedule
@@ -11,6 +22,7 @@ from slack.news_mcp.progress_reporter import (
     SlackTwoMessageProgressReporter,
     make_slack_progress_callback,
 )
+from slack.news_mcp.rss_data_select_picker_ui import open_rss_data_picker
 from slack.news_mcp.rss_picker_ui import open_rss_picker
 from slack.news_mcp.schedule_worker import (
     get_schedule_status,
@@ -23,7 +35,7 @@ try:
     from mcp.server.fastmcp import FastMCP as _MCPServerClass
 except ModuleNotFoundError:
     from mcp.server.mcpserver import MCPServer as _MCPServerClass
-from slack.news_mcp.rss_data_select_picker_ui import open_rss_data_picker
+
 mcp = _MCPServerClass("slack-news-mcp")
 
 _SLACK_RUNTIME_CTX: ContextVar[Dict[str, Any]] = ContextVar(
@@ -54,6 +66,39 @@ def set_slack_runtime_context(
 
 def reset_slack_runtime_context(token: Any) -> None:
     _SLACK_RUNTIME_CTX.reset(token)
+
+
+def _resolve_sqlite_path_safe(sqlite_path: Optional[str] = None) -> str:
+    if sqlite_path and str(sqlite_path).strip():
+        return str(sqlite_path).strip()
+    env_path = (os.getenv("NEWS_SQLITE_PATH") or "").strip()
+    if env_path:
+        return env_path
+    resolved = _resolve_sqlite_path(None)
+    return str(resolved) if resolved else DEFAULT_SQLITE_PATH
+
+
+def _call_core_mcp_tool(fn_name: str, **kwargs: Any) -> Dict[str, Any]:
+    ctx = _SLACK_RUNTIME_CTX.get() or {}
+    mcp_tools = ctx.get("mcp_tools")
+    fn = getattr(mcp_tools, fn_name, None) if mcp_tools is not None else None
+    if not callable(fn):
+        return {"status": "error", "message": f"코어 도구 '{fn_name}'를 찾지 못했습니다."}
+    try:
+        raw = fn(**kwargs)
+    except TypeError:
+        filtered = {k: v for k, v in kwargs.items() if v is not None}
+        raw = fn(**filtered)
+
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {"status": "ok", "data": parsed}
+        except Exception:
+            return {"status": "ok", "raw": raw}
+    if isinstance(raw, dict):
+        return raw
+    return {"status": "ok", "data": raw}
 
 
 @mcp.tool()
@@ -129,7 +174,7 @@ def collect_rss_for_slack_tool(
             sources_config=[cfg],
             limit=cfg.get("limit", planned.get("default_limit")),
             storage_mode=cfg.get("storage_mode") or effective_mode,
-            sqlite_path=cfg.get("sqlite_path") or sqlite_path or _resolve_sqlite_path(None),
+            sqlite_path=cfg.get("sqlite_path") or _resolve_sqlite_path_safe(sqlite_path),
             on_item_progress=cb,
         )
         saved_now = int(single_res.get("saved_total") or 0)
@@ -226,7 +271,7 @@ def fetch_stored_news_for_rewrite_tool(
         include_raw_content=include_raw_content,
         include_uncompleted=True,
         storage_backend=storage_backend,
-        sqlite_path=sqlite_path or _resolve_sqlite_path(None),
+        sqlite_path=_resolve_sqlite_path_safe(sqlite_path),
     )
 
 
@@ -244,7 +289,7 @@ def fetch_issues_for_rewrite_tool(
     """이슈 및 기자별 관점 데이터를 조회해 Slack 쪽 재작성/가공 단계에 전달합니다."""
     issues = load_issues_with_perspectives(
         limit=limit,
-        db_path=_resolve_sqlite_path(sqlite_path),
+        db_path=_resolve_sqlite_path_safe(sqlite_path),
         storage_backend=storage_backend,
         category=category,
         keyword=keyword,
@@ -328,6 +373,7 @@ def get_rss_schedule_status() -> str:
     """현재 주기 RSS 수집 스케줄 상태를 조회합니다."""
     return json.dumps(get_schedule_status(), ensure_ascii=False, default=str)
 
+
 @mcp.tool()
 def open_stored_news_picker_for_slack_tool(
     channel: Optional[str] = None,
@@ -362,6 +408,132 @@ def open_stored_news_picker_for_slack_tool(
         "opened_picker": True,
         "channel": target_channel,
     }
+
+
+@mcp.tool()
+def set_storage_backend_for_slack_tool(
+    storage_backend: str,
+    sqlite_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """활성 저장소 백엔드를 sqlite 또는 postgres로 전환합니다."""
+    resolved_sqlite = _resolve_sqlite_path_safe(sqlite_path)
+    res = _call_core_mcp_tool(
+        "set_storage_backend",
+        storage_backend=storage_backend,
+        sqlite_path=resolved_sqlite,
+    )
+    if res.get("status") == "error":
+        normalized = str(storage_backend or "").strip().lower()
+        if normalized in ("sqlite", "postgres"):
+            persisted = write_persisted_storage_mode(normalized)
+            return {"status": "ok", "STORAGE_BACKEND": persisted}
+    return res
+
+
+@mcp.tool()
+def export_sqlite_file_for_slack_tool(
+    sqlite_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """로컬 SQLite DB 파일 경로 및 메타정보를 반환합니다."""
+    resolved = _resolve_sqlite_path_safe(sqlite_path)
+    res = _call_core_mcp_tool("export_sqlite_file", sqlite_path=resolved)
+    if res.get("status") == "ok" and res.get("file_path"):
+        return res
+    if os.path.isfile(resolved):
+        return {
+            "status": "ok",
+            "file_path": resolved,
+            "filename": os.path.basename(resolved),
+            "size_bytes": os.path.getsize(resolved),
+        }
+    return {
+        "status": "error",
+        "message": f"SQLite 파일을 찾지 못했습니다: {resolved}",
+    }
+
+
+@mcp.tool()
+def get_storage_status_for_slack_tool(
+    storage_backend: Optional[str] = None,
+    sqlite_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """현재 활성 저장소 모드(SQLite/PostgreSQL)와 연결·경로 상태를 조회합니다."""
+    resolved_sqlite = _resolve_sqlite_path_safe(sqlite_path)
+    res = _call_core_mcp_tool(
+        "get_storage_status",
+        storage_backend=storage_backend,
+        sqlite_path=resolved_sqlite,
+    )
+    exists = os.path.isfile(resolved_sqlite)
+    size_bytes = os.path.getsize(resolved_sqlite) if exists else 0
+    pg_configured = bool(os.getenv("DATABASE_URL"))
+
+    if res.get("status") != "error":
+        res.setdefault("sqlite_path", resolved_sqlite)
+        res.setdefault("sqlite_exists", exists)
+        res.setdefault("sqlite_size_bytes", size_bytes)
+        res.setdefault("postgres_configured", pg_configured)
+        res.setdefault("state_file_path", str(STATE_FILE_PATH))
+        return res
+
+    active_backend = (
+        str(storage_backend).strip().lower()
+        if storage_backend
+        else str(
+            read_persisted_storage_mode()
+            or get_active_storage_backend()
+            or "sqlite"
+        ).strip().lower()
+    )
+    return {
+        "status": "ok",
+        "active_backend": active_backend,
+        "sqlite_path": resolved_sqlite,
+        "sqlite_exists": exists,
+        "sqlite_size_bytes": size_bytes,
+        "postgres_configured": pg_configured,
+        "state_file_path": str(STATE_FILE_PATH),
+    }
+
+
+@mcp.tool()
+def get_storage_stats_for_slack_tool(
+    target_backend: Optional[str] = None,
+    sqlite_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """저장소별 총 기사 수, 언론사/분야 분포, 기간 통계를 조회합니다."""
+    return _call_core_mcp_tool(
+        "get_storage_stats",
+        target_backend=target_backend,
+        sqlite_path=_resolve_sqlite_path_safe(sqlite_path),
+    )
+
+
+@mcp.tool()
+def sync_sqlite_to_postgres_for_slack_tool(
+    limit: Optional[int] = None,
+    sqlite_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """로컬 SQLite 데이터를 PostgreSQL(Neon)로 단방향 동기화합니다."""
+    return _call_core_mcp_tool(
+        "sync_sqlite_to_postgres",
+        limit=limit,
+        sqlite_path=_resolve_sqlite_path_safe(sqlite_path),
+    )
+
+
+@mcp.tool()
+def sync_postgres_to_sqlite_for_slack_tool(
+    limit: Optional[int] = None,
+    sqlite_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """PostgreSQL(Neon) 데이터를 로컬 SQLite로 단방향 동기화합니다."""
+    return _call_core_mcp_tool(
+        "sync_postgres_to_sqlite",
+        limit=limit,
+        sqlite_path=_resolve_sqlite_path_safe(sqlite_path),
+    )
+
 
 if __name__ == "__main__":
     mcp.run()

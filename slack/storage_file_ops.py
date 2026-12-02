@@ -1,465 +1,432 @@
+from __future__ import annotations
+
 import json
+import logging
 import os
+import sqlite3
 import tempfile
-import threading
-from typing import Any, Dict, List, Optional
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Optional
 
-import requests
+from database import UnifiedDatabase
+from NEWS.crawler.sqlite_store import DEFAULT_SQLITE_PATH, init_sqlite_db
 
-from slack.llm_router import (
-    clean_str_arg,
-    extract_delete_args_with_llm,
-    resolve_backend_value_with_llm,
-    resolve_positive_int_with_llm,
-)
-from slack.quiz_handler import import_quiz_json_to_project
-from NEWS.core.storage_backend import DEFAULT_SQLITE_PATH, import_sqlite_file_data
-
-_IMPORT_LOCK = threading.Lock()
+logger = logging.getLogger(__name__)
 
 
-def _is_json_attachment(
-    file_info: Dict[str, Any], raw_bytes: Optional[bytes] = None
-) -> bool:
-    name = (
-        str(file_info.get("name") or file_info.get("title") or "")
-        .strip()
-        .lower()
-    )
-    filetype = str(file_info.get("filetype") or "").strip().lower()
-    mimetype = str(file_info.get("mimetype") or "").strip().lower()
-    if name.endswith(".json") or filetype == "json" or "json" in mimetype:
-        return True
-    if raw_bytes:
-        stripped = raw_bytes.lstrip()
-        if stripped.startswith(b"{") or stripped.startswith(b"["):
-            try:
-                json.loads(raw_bytes.decode("utf-8"))
-                return True
-            except Exception:
-                return False
-    return False
+def _parse_json_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(v).strip() for v in value if v is not None and str(v).strip()]
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return []
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, list):
+                return [str(v).strip() for v in parsed if v is not None and str(v).strip()]
+        except Exception:
+            pass
+        return [x.strip() for x in s.split(",") if x.strip()]
+    return [str(value).strip()] if str(value).strip() else []
 
 
-def download_slack_file(
-    file_info: Dict[str, Any], suffix: str = ".sqlite"
-) -> str:
-    url = file_info.get("url_private_download") or file_info.get("url_private")
-    if not url:
-        raise ValueError("Slack 파일 다운로드 URL이 없어요.")
+def _parse_json_dict(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
 
-    bot_token = (os.environ.get("SLACK_BOT_TOKEN") or "").strip()
-    resp = requests.get(
-        url,
-        headers={"Authorization": f"Bearer {bot_token}"} if bot_token else {},
-        timeout=30,
-    )
-    resp.raise_for_status()
 
-    safe_suffix = suffix if suffix.startswith(".") else f".{suffix}"
-    fd, tmp_path = tempfile.mkstemp(prefix="slack_import_", suffix=safe_suffix)
+def extract_perspectives_from_sqlite(db_path: str) -> list[dict[str, Any]]:
+    """SQLite DB에서 이슈 및 기자 관점 레코드를 추출합니다."""
+    if not Path(db_path).exists():
+        raise FileNotFoundError(f"SQLite 파일을 찾을 수 없습니다: {db_path}")
+
+    conn: Optional[sqlite3.Connection] = None
     try:
-        with os.fdopen(fd, "wb") as tmp_f:
-            tmp_f.write(resp.content)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+
+        tables = {
+            r[0]
+            for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        required = {"news_issues", "news_perspectives"}
+        if not required.issubset(tables):
+            raise ValueError(
+                f"필수 테이블({sorted(required)})이 누락되었습니다. 현재 테이블: {sorted(tables)}"
+            )
+
+        has_categories = "categories" in tables
+        has_sources = "sources" in tables
+
+        sql = f"""
+            SELECT
+                p.id AS perspective_id,
+                p.issue_id,
+                p.source_id,
+                p.title,
+                p.author_name,
+                p.url,
+                p.summary_facts,
+                p.author_opinion,
+                p.stance_type,
+                p.raw_content,
+                p.content_hash,
+                p.thumbnail_url,
+                p.processing_status,
+                p.model_version,
+                p.metadata,
+                p.published_at,
+                p.created_at,
+                i.issue_title,
+                i.representative_summary,
+                i.category_id,
+                i.keywords AS issue_keywords,
+                i.issue_hash,
+                {"c.name AS category_name" if has_categories else "NULL AS category_name"},
+                {"s.name AS source_name" if has_sources else "NULL AS source_name"}
+            FROM news_perspectives p
+            JOIN news_issues i ON p.issue_id = i.id
+            {"LEFT JOIN categories c ON i.category_id = c.id" if has_categories else ""}
+            {"LEFT JOIN sources s ON p.source_id = s.id" if has_sources else ""}
+            ORDER BY p.id ASC
+        """
+        rows = [dict(r) for r in cur.execute(sql).fetchall()]
+
+        records: list[dict[str, Any]] = []
+        for row in rows:
+            meta = _parse_json_dict(row.get("metadata"))
+            keywords = _parse_json_list(row.get("issue_keywords")) or _parse_json_list(meta.get("keywords"))
+            summary = (
+                row.get("summary_facts")
+                or row.get("representative_summary")
+                or meta.get("summary")
+                or ""
+            )
+            records.append({
+                "perspective_id": row.get("perspective_id"),
+                "issue_id": row.get("issue_id"),
+                "issue_title": row.get("issue_title") or row.get("title") or "",
+                "representative_summary": row.get("representative_summary") or summary,
+                "issue_hash": row.get("issue_hash") or "",
+                "category": row.get("category_name") or meta.get("category") or "종합",
+                "source": row.get("source_name") or meta.get("source") or "기타언론",
+                "keywords": keywords,
+                "title": row.get("title") or "",
+                "author_name": row.get("author_name") or "",
+                "url": row.get("url") or "",
+                "summary": summary,
+                "summary_facts": row.get("summary_facts") or summary,
+                "author_opinion": row.get("author_opinion") or "",
+                "stance_type": row.get("stance_type") or "neutral",
+                "content": row.get("raw_content") or "",
+                "raw_content": row.get("raw_content") or "",
+                "content_hash": row.get("content_hash") or "",
+                "thumbnail_url": row.get("thumbnail_url") or "",
+                "processing_status": row.get("processing_status") or "completed",
+                "model_version": row.get("model_version") or "",
+                "metadata": meta,
+                "published_at": row.get("published_at") or "",
+                "created_at": row.get("created_at") or "",
+            })
+        return records
+    except Exception as exc:
+        logger.exception("SQLite 레코드 추출 실패 (%s): %s", db_path, exc)
         raise
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _get_local_sqlite_db(sqlite_path: Optional[str] = None) -> UnifiedDatabase:
+    """로컬 SQLite 전용 UnifiedDatabase 인스턴스를 반환하고 스키마를 초기화합니다."""
+    target_path = init_sqlite_db(sqlite_path or DEFAULT_SQLITE_PATH)
+    db = UnifiedDatabase(db_url=target_path, sqlite_path=target_path)
+    db.backend = "sqlite"
+    db.sqlite_path = target_path
+    db.db_path = target_path
+    db.db_url = target_path
+    db.init_db()
+    return db
+
+
+def _fetch_existing_sqlite_urls(db: UnifiedDatabase) -> set[str]:
+    """대상 로컬 SQLite에 이미 저장된 기사 URL 집합을 한 번에 조회합니다."""
+    existing: set[str] = set()
+    conn = None
+    try:
+        conn = db._connect_sqlite()
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT url FROM news_perspectives WHERE url IS NOT NULL AND TRIM(url) != ''"
+        )
+        for row in cur.fetchall() or []:
+            val = row["url"] if isinstance(row, dict) else row[0]
+            if val and str(val).strip():
+                existing.add(str(val).strip())
+    except Exception as exc:
+        logger.warning("기존 SQLite URL 조회 실패: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return existing
+
+
+def import_sqlite_into_local_sqlite(
+    source_sqlite_path: str,
+    target_sqlite_path: Optional[str] = None,
+    on_status: Optional[Callable[[str], None]] = None,
+) -> dict[str, int]:
+    """업로드된 SQLite 파일의 레코드를 URL 중복 확인 후 로컬 SQLite에 적재합니다."""
+    db = _get_local_sqlite_db(target_sqlite_path)
+
+    if callable(on_status):
+        on_status("📂 SQLite 파일에서 뉴스 데이터를 추출하는 중이에요...")
+    records = extract_perspectives_from_sqlite(source_sqlite_path)
+    total = len(records)
+
+    existing_urls = _fetch_existing_sqlite_urls(db)
+    seen_in_batch: set[str] = set()
+
+    if callable(on_status):
+        on_status(f"💾 로컬 SQLite(`{db.sqlite_path}`)에 총 {total}건 적재를 시작합니다...")
+
+    saved = 0
+    skipped_dup = 0
+    for idx, rec in enumerate(records, start=1):
+        url = str(rec.get("url") or "").strip()
+        if url and (url in existing_urls or url in seen_in_batch):
+            skipped_dup += 1
+            continue
+
+        db.save_news_article(rec)
+        saved += 1
+        if url:
+            seen_in_batch.add(url)
+
+        if callable(on_status) and (idx == 1 or idx % 50 == 0 or idx == total):
+            on_status(
+                f"📥 진행 중: {idx}/{total}건 (신규 저장 {saved}건, 중복 스킵 {skipped_dup}건)"
+            )
+
+    return {
+        "extracted": total,
+        "saved": saved,
+        "merged": 0,
+        "skipped_duplicate_url": skipped_dup,
+    }
+
+
+def _is_json_file(filename: str, mimetype: str = "") -> bool:
+    name_l = (filename or "").lower()
+    mime_l = (mimetype or "").lower()
+    return name_l.endswith(".json") or "json" in mime_l
+
+
+def _download_slack_file(file_info: dict[str, Any], bot_token: str) -> str:
+    url = (
+        file_info.get("url_private_download")
+        or file_info.get("url_private")
+        or ""
+    ).strip()
+    if not url:
+        raise ValueError("Slack 파일 다운로드 URL이 없습니다.")
+
+    filename = file_info.get("name") or "slack_upload"
+    suffix = Path(filename).suffix or ".bin"
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+    tmp_path = tmp.name
+    tmp.close()
+
+    headers = {}
+    if bot_token:
+        headers["Authorization"] = f"Bearer {bot_token}"
+
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        Path(tmp_path).write_bytes(resp.read())
     return tmp_path
 
 
-def _format_quiz_import_output(orig_name: str, result: Dict[str, Any]) -> str:
-    status = result.get("status")
-    if status == "error":
-        return (
-            f"🚫 *퀴즈 JSON 반영 차단* (`{orig_name}`)\n"
-            f"• 사유: {result.get('message')}\n"
-            f"• `PROJECT/` JSON 데이터는 변경되지 않았어요."
-        )
-
-    inserted_ids = result.get("inserted_ids") or []
-    skipped_dups = result.get("skipped_duplicates") or []
-    rejected = result.get("rejected") or []
-
-    lines = [
-        f"📥 *PROJECT 퀴즈 JSON 반영 완료* (`{orig_name}`)",
-        f"• 신규 저장: *{result.get('inserted_count', 0)}건* `{inserted_ids}`",
-    ]
-    if skipped_dups:
-        lines.append(f"• 중복 건너뜀: `{skipped_dups}`")
-    if rejected:
-        err_preview = "; ".join(
-            f"[{r.get('index')}] {', '.join(r.get('errors') or [])}"
-            for r in rejected[:5]
-        )
-        lines.append(
-            f"⚠️ *구조 오류로 제외됨 ({len(rejected)}건)*: {err_preview}"
-        )
-    return "\n".join(lines)
-
-
 def process_slack_files(
-    attached_files: List[Dict[str, Any]],
-    say: Any,
-    fallback_topic: Optional[str] = None,
-    overwrite: bool = False,
-) -> List[Dict[str, Any]]:
-    if not attached_files:
+    files: list[dict[str, Any]],
+    target_db: Any = None,
+    bot_token: Optional[str] = None,
+    quiz_importer: Optional[Callable[[str], Any]] = None,
+    say: Any = None,
+    sqlite_path: Optional[str] = None,
+) -> list[str]:
+    """Slack 첨부파일(.sqlite / .json)을 내려받아 로컬 SQLite 또는 퀴즈 로더로 반영합니다."""
+    if not files:
         return []
 
-    quiz_import_results: List[Dict[str, Any]] = []
+    if say is None and callable(target_db):
+        say = target_db
 
-    with _IMPORT_LOCK:
-        for file_info in attached_files:
-            if not isinstance(file_info, dict):
-                continue
-            orig_name = file_info.get("name") or "uploaded_file"
-            is_json_hint = _is_json_attachment(file_info)
-            tmp_path = None
+    def _emit_status(msg: str) -> None:
+        if callable(say):
             try:
-                tmp_path = download_slack_file(
-                    file_info,
-                    suffix=".json" if is_json_hint else ".sqlite",
-                )
-                raw_bytes = None
-                if not is_json_hint and os.path.exists(tmp_path):
-                    with open(tmp_path, "rb") as f:
-                        raw_bytes = f.read(4096)
+                say(text=msg)
+            except Exception:
+                pass
 
-                if is_json_hint or _is_json_attachment(
-                    file_info, raw_bytes=raw_bytes
-                ):
-                    quiz_res = import_quiz_json_to_project(
-                        raw_json_or_path=tmp_path,
-                        fallback_topic=fallback_topic,
-                        overwrite=overwrite,
-                    )
-                    quiz_import_results.append(quiz_res)
-                    say(text=_format_quiz_import_output(orig_name, quiz_res))
-                    continue
+    token = (bot_token or os.getenv("SLACK_BOT_TOKEN") or "").strip()
+    results: list[str] = []
 
-                result = import_sqlite_file_data(
-                    uploaded_sqlite_path=tmp_path,
-                    target_sqlite_path=DEFAULT_SQLITE_PATH,
-                )
-            except Exception as e:
-                say(text=f"❌ `{orig_name}` 파일을 가져오는 중 실패했어요: {e}")
-                continue
-            finally:
-                if tmp_path and os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-
-            status = result.get("status")
-            if status == "ok":
-                say(
-                    text=(
-                        f"📥 *SQLite 데이터 복원/병합 완료* (`{orig_name}`)\n"
-                        f"• 파일 내 전체 기사: {result.get('fetched_count', 0)}건\n"
-                        f"• 신규 반영: *{result.get('inserted_count', 0)}건*\n"
-                        f"• 중복 건너뜀: {result.get('skipped_count', 0)}건"
-                    )
-                )
-            elif status == "rejected":
-                say(
-                    text=(
-                        f"🚫 *파일 반영 거절* (`{orig_name}`)\n"
-                        f"• 사유: {result.get('message')}\n"
-                        f"• 기존 저장소 데이터는 변경되지 않았어요."
-                    )
-                )
-            else:
-                say(
-                    text=(
-                        f"⚠️ 복원 실패 (`{orig_name}`): {result.get('message')}"
-                    )
-                )
-
-    return quiz_import_results
-
-
-def format_sync_result(data: dict, direction_label: str) -> str:
-    if data.get("status") != "ok":
-        return (
-            f"⚠️ 동기화 실패 ({direction_label}):"
-            f" {data.get('message', '알 수 없는 오류')}"
-        )
-
-    limit_val = data.get("limit")
-    limit_text = f"최근 {limit_val}건" if limit_val else "전체"
-    return (
-        f"🔄 *동기화 완료* ({direction_label})\n"
-        f"• 대상 범위: {limit_text} (조회 {data.get('fetched_count', 0)}건)\n"
-        f"• 신규 반영: *{data.get('inserted_count', 0)}건*\n"
-        f"• 중복 건너뜀: {data.get('skipped_count', 0)}건"
-    )
-
-
-def handle_storage_action(
-    tool: str,
-    user_text: str,
-    chosen: Dict[str, Any],
-    event: Dict[str, Any],
-    say: Any,
-    client: Any,
-    mcp_tools: Any,
-) -> None:
-    if tool == "set_storage_backend":
-        target_mode = resolve_backend_value_with_llm(
-            chosen.get("storage_backend"), user_text=user_text
-        )
-        if not target_mode:
-            cur = json.loads(
-                mcp_tools.get_storage_status(sqlite_path=DEFAULT_SQLITE_PATH)
-            ).get("active_backend")
-            target_mode = "postgres" if cur == "sqlite" else "sqlite"
-        data = json.loads(mcp_tools.set_storage_backend(target_mode))
-        say(
-            text=(
-                f"✅ 저장소 백엔드를 `{data.get('STORAGE_BACKEND')}`로"
-                " 변경했어요."
-            )
-        )
-        return
-
-    if tool == "export_sqlite_file":
-        info = json.loads(
-            mcp_tools.export_sqlite_file(sqlite_path=DEFAULT_SQLITE_PATH)
-        )
-        if info.get("status") != "ok":
-            say(
-                text=(
-                    f"❌ {info.get('message') or 'SQLite 파일을 찾지 못했어요.'}"
-                )
-            )
-            return
-        file_path = info["file_path"]
-        filename = info.get("filename") or "news_store.sqlite"
-        size_kb = round((info.get("size_bytes") or 0) / 1024, 1)
+    for f in files:
+        fname = f.get("name") or "unknown"
+        mimetype = f.get("mimetype") or ""
+        local_path: Optional[str] = None
         try:
-            client.files_upload_v2(
-                channel=event.get("channel"),
-                file=file_path,
-                filename=filename,
-                title=filename,
-                initial_comment=(
-                    f"📦 `{filename}` ({size_kb} KB) 파일을 추출했어요."
-                    " 클릭해서 다운로드하세요."
-                ),
-            )
-        except Exception as e:
-            say(text=f"❌ Slack 파일 업로드 실패: {e}")
-        return
-
-    if tool == "get_storage_status":
-        data = json.loads(
-            mcp_tools.get_storage_status(sqlite_path=DEFAULT_SQLITE_PATH)
-        )
-        active_mode = (data.get("active_backend") or "미확인").strip().lower()
-        mode_label = (
-            f"`{active_mode}` (파일 저장중)"
-            if active_mode == "sqlite"
-            else f"`{active_mode}` (neon db로 저장중)"
-            if active_mode == "postgres"
-            else f"`{active_mode}`"
-        )
-        sq = data.get("sqlite") or {}
-        pg = data.get("postgres") or {}
-        sq_status = "정상 준비됨" if sq.get("exists") else "미준비"
-        pg_status = (
-            "정상 연결됨"
-            if pg.get("connected")
-            else "연결 실패"
-            if pg.get("configured")
-            else "미설정"
-        )
-        say(
-            text=(
-                f"📌 *저장소 상태*\n"
-                f"• 현재 모드: {mode_label}\n"
-                f"• SQLite: {sq_status}\n"
-                f"• PostgreSQL: {pg_status}"
-            )
-        )
-        return
-
-    if tool == "get_storage_stats":
-        raw_backend = resolve_backend_value_with_llm(
-            chosen.get("target_backend"), user_text=user_text
-        )
-        explicit_keywords = (
-            "sqlite",
-            "파일",
-            "로컬",
-            "postgres",
-            "postgresql",
-            "neon",
-            "네온",
-        )
-        has_explicit_backend = any(
-            k in (user_text or "").lower() for k in explicit_keywords
-        )
-        target_backend = raw_backend if has_explicit_backend else None
-        data = json.loads(
-            mcp_tools.get_storage_stats(
-                target_backend=target_backend,
-                sqlite_path=DEFAULT_SQLITE_PATH,
-            )
-        )
-        backend = (data.get("backend") or "미확인").strip().lower()
-        backend_label = (
-            f"`{backend}` (파일 저장중)"
-            if backend == "sqlite"
-            else f"`{backend}` (neon db로 저장중)"
-            if backend == "postgres"
-            else f"`{backend}`"
-        )
-        if data.get("status") != "ok":
-            say(
-                text=(
-                    f"📈 *저장소 통계*\n"
-                    f"• 대상 저장소: {backend_label}\n"
-                    f"• 상태:"
-                    f" {data.get('message') or '통계를 불러올 수 없어요.'}"
+            local_path = _download_slack_file(f, token)
+            if _is_json_file(fname, mimetype):
+                if quiz_importer is not None:
+                    quiz_importer(local_path)
+                    results.append(f"JSON 퀴즈 반영 완료: {fname}")
+                else:
+                    results.append(f"JSON 파일 수신됨(importer 미설정): {fname}")
+            else:
+                summary = import_sqlite_into_local_sqlite(
+                    source_sqlite_path=local_path,
+                    target_sqlite_path=sqlite_path,
+                    on_status=_emit_status,
                 )
-            )
-            return
-
-        by_source = data.get("by_source") or []
-        by_category = data.get("by_category") or []
-        src_text = (
-            ", ".join(f"{x['name']} {x['count']}건" for x in by_source)
-            if by_source
-            else "데이터 없음"
-        )
-        cat_text = (
-            ", ".join(f"{x['name']} {x['count']}건" for x in by_category)
-            if by_category
-            else "데이터 없음"
-        )
-        oldest = data.get("oldest_published_at") or "없음"
-        latest = data.get("latest_published_at") or "없음"
-        period_text = (
-            f"`{oldest}` ~ `{latest}`"
-            if (oldest != "없음" and latest != "없음")
-            else f"`{latest}`"
-        )
-        say(
-            text=(
-                f"📈 *저장소 통계*\n"
-                f"• 대상 저장소: {backend_label}\n"
-                f"• 총 기사 수: *{data.get('total_count', 0)}건*\n"
-                f"• 언론사별(상위): {src_text}\n"
-                f"• 분야별(상위): {cat_text}\n"
-                f"• 기사 기간: {period_text}"
-            )
-        )
-        return
-
-    if tool == "sync_sqlite_to_postgres":
-        sync_limit = resolve_positive_int_with_llm(
-            chosen.get("limit"), user_text=user_text, default=None
-        )
-        data = json.loads(
-            mcp_tools.sync_sqlite_to_postgres(
-                limit=sync_limit,
-                sqlite_path=DEFAULT_SQLITE_PATH,
-            )
-        )
-        say(text=format_sync_result(data, "SQLite → Neon DB"))
-        return
-
-    if tool == "sync_postgres_to_sqlite":
-        sync_limit = resolve_positive_int_with_llm(
-            chosen.get("limit"), user_text=user_text, default=None
-        )
-        data = json.loads(
-            mcp_tools.sync_postgres_to_sqlite(
-                limit=sync_limit,
-                sqlite_path=DEFAULT_SQLITE_PATH,
-            )
-        )
-        say(text=format_sync_result(data, "Neon DB → SQLite"))
-        return
-
-    if tool == "delete_news_records":
-        merged = extract_delete_args_with_llm(user_text, chosen)
-        raw_delete_all = merged.get("delete_all")
-        delete_all_val = (
-            raw_delete_all
-            if isinstance(raw_delete_all, bool)
-            else str(raw_delete_all or "").strip().lower()
-            in ("true", "1", "yes")
-        )
-        target_backend = resolve_backend_value_with_llm(
-            clean_str_arg(merged.get("target_backend")),
-            user_text=user_text,
-        )
-
-        if delete_all_val:
-            source_val = category_val = keyword_val = None
-            days_val = limit_val = None
-            order_val = "newest"
-        else:
-            source_val = clean_str_arg(merged.get("source"))
-            category_val = clean_str_arg(merged.get("category"))
-            keyword_val = clean_str_arg(merged.get("keyword"))
-            days_val = resolve_positive_int_with_llm(
-                merged.get("days"), user_text=user_text, default=None
-            )
-            limit_val = resolve_positive_int_with_llm(
-                merged.get("limit"), user_text=user_text, default=None
-            )
-            raw_order = (
-                str(clean_str_arg(merged.get("order")) or "").strip().lower()
-            )
-            order_val = "oldest" if raw_order in ("oldest", "asc") else "newest"
-
-        data = (
-            json.loads(
-                mcp_tools.delete_news_records(
-                    source=source_val,
-                    category=category_val,
-                    keyword=keyword_val,
-                    days=days_val,
-                    limit=limit_val,
-                    order=order_val,
-                    delete_all=delete_all_val,
-                    target_backend=target_backend,
-                    sqlite_path=DEFAULT_SQLITE_PATH,
+                results.append(
+                    f"✅ 로컬 SQLite 반영 완료({fname}): 추출 {summary['extracted']}건 / "
+                    f"신규 저장 {summary['saved']}건 / 중복 스킵 {summary['skipped_duplicate_url']}건"
                 )
-                or "{}"
-            )
-        )
-        if not isinstance(data, dict) or data.get("status") != "ok":
-            say(
-                text=(
-                    "⚠️ 삭제 처리 안내:"
-                    f" {data.get('message') if isinstance(data, dict) else '삭제할 수 없었어요.'}"
-                )
-            )
-            return
+        except Exception as exc:
+            logger.exception("Slack 파일 처리 실패 (%s): %s", fname, exc)
+            results.append(f"❌ 파일 처리 실패({fname}): {exc}")
+        finally:
+            if local_path and os.path.exists(local_path):
+                try:
+                    os.remove(local_path)
+                except OSError:
+                    pass
 
-        cond_parts = []
-        if (data.get("filters") or {}).get("delete_all"):
-            cond_parts.append("전체 데이터")
-        if source_val:
-            cond_parts.append(f"언론사={source_val}")
-        if category_val:
-            cond_parts.append(f"분야={category_val}")
-        if keyword_val:
-            cond_parts.append(f"키워드={keyword_val}")
-        if days_val:
-            cond_parts.append(f"최근 {days_val}일")
-        if limit_val:
-            order_label = "오래된" if order_val == "oldest" else "최근"
-            cond_parts.append(f"{order_label} {limit_val}건")
+    if callable(say) and results:
+        say(text="\n".join(results))
 
-        say(
-            text=(
-                "🗑️ *뉴스 삭제 완료*"
-                f" (`{data.get('backend') or '알 수 없음'}`)\n"
-                f"• 적용 조건:"
-                f" {', '.join(cond_parts) if cond_parts else '지정 조건'}\n"
-                f"• 삭제된 기사 수: *{int(data.get('deleted_count') or 0)}건*"
-            )
+    return results
+
+
+def handle_delete_news_action(
+    payload: Optional[dict[str, Any]] = None,
+    delete_fn: Optional[Callable[..., Any]] = None,
+    *,
+    user_text: str = "",
+    chosen: Optional[dict[str, Any]] = None,
+    say: Any = None,
+    mcp_tools: Any = None,
+    sqlite_path: Optional[str] = None,
+) -> str:
+    """로컬 SQLite 통일 스키마(news_issues / news_perspectives) 기준으로 레코드를 삭제합니다."""
+    raw_payload: dict[str, Any] = dict(payload or {})
+    if isinstance(chosen, dict):
+        nested_args = chosen.get("arguments") or chosen.get("args") or chosen
+        if isinstance(nested_args, dict):
+            for key in ("issue_ids", "perspective_ids", "urls", "keywords"):
+                if not raw_payload.get(key) and nested_args.get(key):
+                    raw_payload[key] = nested_args[key]
+            if not raw_payload.get("keywords") and user_text.strip():
+                raw_payload["keywords"] = [user_text.strip()]
+
+    issue_ids = raw_payload.get("issue_ids") or []
+    perspective_ids = raw_payload.get("perspective_ids") or []
+    urls = raw_payload.get("urls") or []
+    keywords = raw_payload.get("keywords") or []
+
+    if delete_fn is not None:
+        res = delete_fn(
+            issue_ids=issue_ids,
+            perspective_ids=perspective_ids,
+            urls=urls,
+            keywords=keywords,
         )
+        msg = f"삭제 처리 완료: {res}"
+        if callable(say):
+            say(text=msg)
+        return msg
+
+    db = _get_local_sqlite_db(sqlite_path)
+    conn = db._connect_sqlite()
+    deleted_perspectives = 0
+    deleted_issues = 0
+    try:
+        cur = conn.cursor()
+
+        for pid in perspective_ids:
+            cur.execute("DELETE FROM news_perspectives WHERE id = ?", (int(pid),))
+            if cur.rowcount and cur.rowcount > 0:
+                deleted_perspectives += int(cur.rowcount)
+
+        for u in urls:
+            cur.execute("DELETE FROM news_perspectives WHERE url = ?", (str(u).strip(),))
+            if cur.rowcount and cur.rowcount > 0:
+                deleted_perspectives += int(cur.rowcount)
+
+        for iid in issue_ids:
+            cur.execute("DELETE FROM news_issues WHERE id = ?", (int(iid),))
+            if cur.rowcount and cur.rowcount > 0:
+                deleted_issues += int(cur.rowcount)
+
+        for kw in keywords:
+            k = str(kw).strip()
+            if not k:
+                continue
+            pattern = f"%{k}%"
+            cur.execute(
+                """
+                DELETE FROM news_issues
+                WHERE issue_title LIKE ?
+                   OR representative_summary LIKE ?
+                   OR keywords LIKE ?
+                """,
+                (pattern, pattern, pattern),
+            )
+            if cur.rowcount and cur.rowcount > 0:
+                deleted_issues += int(cur.rowcount)
+
+        conn.commit()
+        msg = (
+            f"삭제 완료 — 삭제된 이슈: {deleted_issues}건, "
+            f"직접 삭제된 관점: {deleted_perspectives}건 (이슈 삭제 시 하위 관점 자동 정리)"
+        )
+        if callable(say):
+            say(text=msg)
+        return msg
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.exception("뉴스 삭제 액션 실패: %s", exc)
+        err_msg = f"삭제 중 오류 발생: {exc}"
+        if callable(say):
+            say(text=err_msg)
+        return err_msg
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    initialized = init_sqlite_db()
+    print(f"[완료] 로컬 SQLite 초기화 완료: {initialized}")

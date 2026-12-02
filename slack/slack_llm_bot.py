@@ -22,7 +22,18 @@ from NEWS.core.storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_ba
 from NEWS.crawler.plan_sources_from_request import get_rss_crawling_guide, parse_help_topic
 from NEWS.crawler.schedule import ensure_schedule_plan
 from NEWS.crawler.sqlite_store import init_sqlite_db
-from slack.llm_router import choose_mcp_tool, unwrap_tool_args
+from slack.llm_router import (
+    choose_mcp_tool,
+    resolve_backend_value_with_llm,
+    resolve_positive_int_with_llm,
+    unwrap_tool_args,
+)
+from slack.news_mcp.rss_data_select_picker_ui import (
+    FILTER_MODAL_CALLBACK_ID,
+    handle_rss_data_picker_action,
+    handle_rss_data_search_modal_submit,
+    open_rss_data_search_modal,
+)
 from slack.news_mcp.rss_picker_ui import (
     LIMIT_MODAL_CALLBACK_ID,
     SCHEDULE_MODAL_CALLBACK_ID,
@@ -43,15 +54,15 @@ from slack.news_mcp.schedule_worker import (
 from slack.news_mcp.slack_news_mcp_server import (
     collect_rss_for_slack_tool,
     collect_selected_rss_for_slack,
+    export_sqlite_file_for_slack_tool,
+    get_storage_stats_for_slack_tool,
+    get_storage_status_for_slack_tool,
     open_stored_news_picker_for_slack_tool,
     reset_slack_runtime_context,
     set_slack_runtime_context,
-)
-from slack.news_mcp.rss_data_select_picker_ui import (
-    FILTER_MODAL_CALLBACK_ID,
-    handle_rss_data_picker_action,
-    handle_rss_data_search_modal_submit,
-    open_rss_data_search_modal,
+    set_storage_backend_for_slack_tool,
+    sync_postgres_to_sqlite_for_slack_tool,
+    sync_sqlite_to_postgres_for_slack_tool,
 )
 from slack.quiz_handler import (
     handle_quiz_db_manage,
@@ -61,7 +72,7 @@ from slack.quiz_handler import (
     handle_quiz_ui_submit,
     try_handle_quiz_thread_reply,
 )
-from slack.storage_file_ops import handle_storage_action, process_slack_files
+from slack.storage_file_ops import handle_delete_news_action, process_slack_files
 
 load_dotenv()
 
@@ -89,6 +100,15 @@ _SCHEDULE_PLAN_TOOLS = {"plan_rss_schedule"}
 _SCHEDULE_START_TOOLS = {"start_rss_schedule"}
 _SCHEDULE_STOP_TOOLS = {"stop_rss_schedule"}
 _SCHEDULE_STATUS_TOOLS = {"get_rss_schedule_status"}
+
+_STORAGE_MCP_TOOLS = {
+    "set_storage_backend",
+    "export_sqlite_file",
+    "get_storage_status",
+    "get_storage_stats",
+    "sync_sqlite_to_postgres",
+    "sync_postgres_to_sqlite",
+}
 
 
 def _clean_mention_text(text: str) -> str:
@@ -190,6 +210,214 @@ def _open_fallback_picker_ui(
                     )
                 except Exception:
                     pass
+
+
+def _format_sync_result(data: Dict[str, Any], direction_label: str) -> str:
+    if data.get("status") != "ok":
+        return (
+            f"⚠️ 동기화 실패 ({direction_label}):"
+            f" {data.get('message', '알 수 없는 오류')}"
+        )
+
+    limit_val = data.get("limit")
+    limit_text = f"최근 {limit_val}건" if limit_val else "전체"
+    return (
+        f"🔄 *동기화 완료* ({direction_label})\n"
+        f"• 대상 범위: {limit_text} (조회 {data.get('fetched_count', 0)}건)\n"
+        f"• 신규 반영: *{data.get('inserted_count', 0)}건*\n"
+        f"• 중복 건너뜀: {data.get('skipped_count', 0)}건"
+    )
+
+
+def _try_handle_storage_mcp_tool(
+    tool_name: str,
+    args: Dict[str, Any],
+    *,
+    user_text: str,
+    channel_id: str,
+    client: Any,
+    say: Any,
+    thread_ts: Optional[str] = None,
+) -> bool:
+    if tool_name not in _STORAGE_MCP_TOOLS:
+        return False
+
+    token = set_slack_runtime_context(
+        channel_id=channel_id,
+        client=client,
+        say=say,
+        thread_ts=thread_ts,
+        mcp_tools=mcp_tools,
+    )
+    try:
+        if tool_name == "set_storage_backend":
+            target_mode = resolve_backend_value_with_llm(
+                args.get("storage_backend"), user_text=user_text
+            )
+            if not target_mode:
+                cur = get_storage_status_for_slack_tool(sqlite_path=DEFAULT_SQLITE_PATH).get(
+                    "active_backend"
+                )
+                target_mode = "postgres" if cur == "sqlite" else "sqlite"
+            data = set_storage_backend_for_slack_tool(
+                storage_backend=target_mode,
+                sqlite_path=args.get("sqlite_path") or DEFAULT_SQLITE_PATH,
+            )
+            say(
+                text=(
+                    f"✅ 저장소 백엔드를 `{data.get('STORAGE_BACKEND') or target_mode}`로"
+                    " 변경했어요."
+                )
+            )
+            return True
+
+        if tool_name == "export_sqlite_file":
+            info = export_sqlite_file_for_slack_tool(
+                sqlite_path=args.get("sqlite_path") or DEFAULT_SQLITE_PATH
+            )
+            if info.get("status") != "ok":
+                say(text=f"❌ {info.get('message') or 'SQLite 파일을 찾지 못했어요.'}")
+                return True
+            file_path = info["file_path"]
+            filename = info.get("filename") or "news_store.sqlite"
+            size_kb = round((info.get("size_bytes") or 0) / 1024, 1)
+            try:
+                client.files_upload_v2(
+                    channel=channel_id,
+                    file=file_path,
+                    filename=filename,
+                    title=filename,
+                    initial_comment=(
+                        f"📦 `{filename}` ({size_kb} KB) 파일을 추출했어요."
+                        " 클릭해서 다운로드하세요."
+                    ),
+                )
+            except Exception as e:
+                say(text=f"❌ Slack 파일 업로드 실패: {e}")
+            return True
+
+        if tool_name == "get_storage_status":
+            status_data = get_storage_status_for_slack_tool(
+                storage_backend=args.get("storage_backend") or args.get("target_backend"),
+                sqlite_path=args.get("sqlite_path"),
+            )
+            active_backend = str(
+                status_data.get("active_backend") or get_active_storage_backend() or "sqlite"
+            ).lower()
+            mode_label = (
+                "PostgreSQL (Neon)" if active_backend == "postgres" else "SQLite (로컬)"
+            )
+            lines = [
+                "📦 *현재 저장소 상태*",
+                f"• 활성 백엔드: *{mode_label}* (`{active_backend}`)",
+            ]
+            if status_data.get("sqlite_path"):
+                exists_str = "존재함" if status_data.get("sqlite_exists") else "없음"
+                size_kb = round((status_data.get("sqlite_size_bytes") or 0) / 1024, 1)
+                lines.append(
+                    f"• SQLite 경로: `{status_data['sqlite_path']}` ({exists_str}, {size_kb} KB)"
+                )
+            if "postgres_configured" in status_data:
+                pg_str = "설정됨" if status_data.get("postgres_configured") else "미설정"
+                lines.append(f"• PostgreSQL(`DATABASE_URL`): {pg_str}")
+            say(text="\n".join(lines))
+            return True
+
+        if tool_name == "get_storage_stats":
+            raw_backend = resolve_backend_value_with_llm(
+                args.get("target_backend"), user_text=user_text
+            )
+            explicit_keywords = (
+                "sqlite",
+                "파일",
+                "로컬",
+                "postgres",
+                "postgresql",
+                "neon",
+                "네온",
+            )
+            has_explicit_backend = any(
+                k in (user_text or "").lower() for k in explicit_keywords
+            )
+            target_backend = raw_backend if has_explicit_backend else None
+            data = get_storage_stats_for_slack_tool(
+                target_backend=target_backend,
+                sqlite_path=args.get("sqlite_path") or DEFAULT_SQLITE_PATH,
+            )
+            backend = str(data.get("backend") or "미확인").strip().lower()
+            backend_label = (
+                f"`{backend}` (파일 저장중)"
+                if backend == "sqlite"
+                else f"`{backend}` (neon db로 저장중)"
+                if backend == "postgres"
+                else f"`{backend}`"
+            )
+            if data.get("status") != "ok":
+                say(
+                    text=(
+                        f"📈 *저장소 통계*\n"
+                        f"• 대상 저장소: {backend_label}\n"
+                        f"• 상태: {data.get('message') or '통계를 불러올 수 없어요.'}"
+                    )
+                )
+                return True
+
+            by_source = data.get("by_source") or []
+            by_category = data.get("by_category") or []
+            src_text = (
+                ", ".join(f"{x['name']} {x['count']}건" for x in by_source)
+                if by_source
+                else "데이터 없음"
+            )
+            cat_text = (
+                ", ".join(f"{x['name']} {x['count']}건" for x in by_category)
+                if by_category
+                else "데이터 없음"
+            )
+            oldest = data.get("oldest_published_at") or "없음"
+            latest = data.get("latest_published_at") or "없음"
+            period_text = (
+                f"`{oldest}` ~ `{latest}`"
+                if (oldest != "없음" and latest != "없음")
+                else f"`{latest}`"
+            )
+            say(
+                text=(
+                    f"📈 *저장소 통계*\n"
+                    f"• 대상 저장소: {backend_label}\n"
+                    f"• 총 기사 수: *{data.get('total_count', 0)}건*\n"
+                    f"• 언론사별(상위): {src_text}\n"
+                    f"• 분야별(상위): {cat_text}\n"
+                    f"• 기사 기간: {period_text}"
+                )
+            )
+            return True
+
+        if tool_name == "sync_sqlite_to_postgres":
+            sync_limit = resolve_positive_int_with_llm(
+                args.get("limit"), user_text=user_text, default=None
+            )
+            data = sync_sqlite_to_postgres_for_slack_tool(
+                limit=sync_limit,
+                sqlite_path=args.get("sqlite_path") or DEFAULT_SQLITE_PATH,
+            )
+            say(text=_format_sync_result(data, "SQLite → Neon DB"))
+            return True
+
+        if tool_name == "sync_postgres_to_sqlite":
+            sync_limit = resolve_positive_int_with_llm(
+                args.get("limit"), user_text=user_text, default=None
+            )
+            data = sync_postgres_to_sqlite_for_slack_tool(
+                limit=sync_limit,
+                sqlite_path=args.get("sqlite_path") or DEFAULT_SQLITE_PATH,
+            )
+            say(text=_format_sync_result(data, "Neon DB → SQLite"))
+            return True
+    finally:
+        reset_slack_runtime_context(token)
+
+    return False
 
 
 def _try_handle_schedule_tool(
@@ -310,7 +538,15 @@ def handle_mention(event, say, client):
 
     attached_files = event.get("files") or []
     if attached_files:
-        process_slack_files(attached_files, say)
+        process_slack_files(
+            attached_files,
+            say=say,
+            sqlite_path=DEFAULT_SQLITE_PATH,
+        )
+        if not user_text:
+            return
+    if attached_files:
+        process_slack_files(attached_files, say=say)
         if not user_text:
             return
 
@@ -381,8 +617,6 @@ def handle_mention(event, say, client):
         threading.Thread(target=_start_schedule_bg, daemon=True).start()
         return
 
-
-
     if _try_handle_schedule_tool(
         tool,
         chosen,
@@ -392,6 +626,26 @@ def handle_mention(event, say, client):
         say=say,
         thread_ts=event.get("thread_ts"),
     ):
+        return
+
+    if _try_handle_storage_mcp_tool(
+        tool,
+        args,
+        user_text=user_text,
+        channel_id=channel_id,
+        client=client,
+        say=say,
+        thread_ts=event.get("thread_ts"),
+    ):
+        return
+
+    if tool == "delete_news_records":
+        handle_delete_news_action(
+            user_text=user_text,
+            chosen=chosen,
+            say=say,
+            mcp_tools=mcp_tools,
+        )
         return
 
     if tool == "run_rss_by_request":
@@ -480,6 +734,9 @@ def handle_mention(event, say, client):
         return
 
     if tool == "query_stored_news":
+        say(text="🔍 저장된 뉴스 데이터를 불러오는 중이에요...")
+        target_sqlite = args.get("sqlite_path") or DEFAULT_SQLITE_PATH
+        target_backend = args.get("storage_backend") or args.get("target_backend") or "sqlite"
         token = set_slack_runtime_context(
             channel_id=channel_id,
             client=client,
@@ -494,26 +751,13 @@ def handle_mention(event, say, client):
                 category=args.get("category"),
                 source=args.get("source"),
                 days=args.get("days"),
-                storage_backend=args.get("storage_backend") or args.get("target_backend"),
-                sqlite_path=args.get("sqlite_path"),
+                storage_backend=target_backend,
+                sqlite_path=target_sqlite,
                 client=client,
             )
         finally:
             reset_slack_runtime_context(token)
         return
-
-
-    handle_storage_action(
-        tool=tool,
-        user_text=user_text,
-        chosen=chosen,
-        event=event,
-        say=say,
-        client=client,
-        mcp_tools=mcp_tools,
-    )
-
-
 @app.action("quiz_choice_select")
 def handle_quiz_radio_select(ack):
     ack()
@@ -601,7 +845,9 @@ def handle_message_events(event, say, client):
 
     attached_files = event.get("files") or []
     if attached_files:
-        process_slack_files(attached_files, say)
+        process_slack_files(attached_files, say=say)
+        if not cleaned_text:
+            return
 
 
 @app.action(re.compile(r"^rss_picker_"))
@@ -654,6 +900,7 @@ def handle_rss_picker_actions(ack, body, client):
         on_submit_collect=_on_submit,
     )
 
+
 @app.action("rss_data_open_search_modal")
 def handle_rss_data_search_modal_open_action(ack, body, client):
     ack()
@@ -678,6 +925,7 @@ def handle_rss_data_picker_actions(ack, body, client):
         body=body,
         client=client,
     )
+
 
 if __name__ == "__main__":
     current_backend = get_active_storage_backend()

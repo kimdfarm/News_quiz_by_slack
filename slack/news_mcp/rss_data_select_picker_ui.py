@@ -2,18 +2,21 @@ from datetime import datetime
 import importlib
 import json
 import math
+import os
 import re
+import sqlite3
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from NEWS.core.storage_backend import DEFAULT_SQLITE_PATH
+
 PAGE_SIZE = 5
 MAX_QUERY_FETCH_LIMIT = 100
-DB_SCAN_FALLBACK_LIMIT = 1000
+DB_SCAN_FALLBACK_LIMIT = 2000
 
 ACTIVE_DATA_PICKERS: Dict[str, Dict[str, Any]] = {}
 _DATA_PICKER_LOCK = threading.Lock()
 
-# 상단 < > 버튼으로 전환할 체크박스 표시 필드 목록
 DISPLAY_FIELDS: List[Tuple[str, str]] = [
     ("title", "제목"),
     ("category", "카테고리"),
@@ -24,7 +27,7 @@ DISPLAY_FIELDS: List[Tuple[str, str]] = [
 ]
 
 FILTER_MODAL_CALLBACK_ID = "rss_data_picker_filter_modal_submit"
-SLACK_LIMIT_NOTICE = "Slack 한계 때문에 모든 데이터를 조회할 수 없습니다."
+SLACK_LIMIT_NOTICE = "Slack 한계 때문에 최대 100건까지만 조회·선택할 수 있습니다."
 
 
 def _safe_int(val: Any) -> Optional[int]:
@@ -42,6 +45,95 @@ def _safe_int(val: Any) -> Optional[int]:
         return int(m.group(0))
     except Exception:
         return None
+
+
+def _cleanup_sqlite_wal_files(sqlite_path: Optional[str]) -> None:
+    """SQLite 조회 후 -wal / -shm 파일이 남지 않도록 체크포인트 및 DELETE 모드로 전환합니다."""
+    target = (sqlite_path or "").strip() or DEFAULT_SQLITE_PATH
+    if not target or not os.path.exists(target):
+        return
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(target, timeout=5.0)
+        conn.execute("PRAGMA busy_timeout=3000;")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        conn.execute("PRAGMA journal_mode=DELETE;")
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _get_available_filter_options(sqlite_path: Optional[str]) -> Tuple[List[str], List[str]]:
+    """SQLite DB에서 실제 존재하는 카테고리 및 언론사 목록을 조회합니다."""
+    target = (sqlite_path or "").strip() or DEFAULT_SQLITE_PATH
+    categories: List[str] = []
+    sources: List[str] = []
+    if not target or not os.path.exists(target):
+        return categories, sources
+
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(target, timeout=5.0)
+        cur = conn.cursor()
+        tables = {
+            r[0]
+            for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "categories" in tables:
+            rows = cur.execute(
+                "SELECT DISTINCT name FROM categories WHERE name IS NOT NULL AND TRIM(name) != '' ORDER BY name ASC"
+            ).fetchall()
+            categories = [str(r[0]).strip() for r in rows if r[0]]
+        if "sources" in tables:
+            rows = cur.execute(
+                "SELECT DISTINCT name FROM sources WHERE name IS NOT NULL AND TRIM(name) != '' ORDER BY name ASC"
+            ).fetchall()
+            sources = [str(r[0]).strip() for r in rows if r[0]]
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        _cleanup_sqlite_wal_files(target)
+
+    return categories, sources
+
+
+def _count_total_sqlite_records(sqlite_path: Optional[str]) -> Optional[int]:
+    """필터가 없을 때 DB 전체 기사 건수를 정확히 반환합니다."""
+    target = (sqlite_path or "").strip() or DEFAULT_SQLITE_PATH
+    if not target or not os.path.exists(target):
+        return None
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(target, timeout=5.0)
+        cur = conn.cursor()
+        tables = {
+            r[0]
+            for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "news_perspectives" in tables:
+            row = cur.execute("SELECT COUNT(*) FROM news_perspectives").fetchone()
+            return int(row[0]) if row else 0
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        _cleanup_sqlite_wal_files(target)
+    return None
 
 
 def _parse_sort_key(item: Dict[str, Any], idx: int) -> Tuple[float, int]:
@@ -127,7 +219,6 @@ def _normalize_article_record(raw: Any, idx: int) -> Dict[str, Any]:
 
 
 def _format_item_label_by_field(item: Dict[str, Any], field_key: str) -> str:
-    """상단 < > 표시 모드(제목, 카테고리, 언론사, 시간, URL, 키워드)에 맞춰 체크박스 라벨을 생성합니다."""
     title = item.get("title") or "제목 없음"
     source = item.get("source") or "출처미상"
     category = item.get("category") or "기타"
@@ -146,52 +237,78 @@ def _format_item_label_by_field(item: Dict[str, Any], field_key: str) -> str:
         text = f"{title[:26]} · {url}"
     elif field_key == "keywords":
         text = f"[{keywords[:24]}] {title}"
-    else:  # "title"
+    else:
         text = f"{title} ({source})"
 
     return text[:75]
 
 
+def _normalize_str_list(val: Any) -> List[str]:
+    if not val:
+        return []
+    if isinstance(val, (list, tuple, set)):
+        return [str(x).strip() for x in val if str(x).strip()]
+    s = str(val).strip()
+    if not s:
+        return []
+    return [x.strip() for x in s.split(",") if x.strip()]
+
+
 def _matches_filters(item: Dict[str, Any], filters: Dict[str, Any]) -> bool:
     kw = str(filters.get("keyword") or "").strip().lower()
-    cat = str(filters.get("category") or "").strip().lower()
-    src = str(filters.get("source") or "").strip().lower()
+    cats = [c.lower() for c in _normalize_str_list(filters.get("categories") or filters.get("category"))]
+    srcs = [s.lower() for s in _normalize_str_list(filters.get("sources") or filters.get("source"))]
     days = filters.get("days")
 
-    if kw and kw not in item.get("search_blob", ""):
-        return False
-    if cat and cat not in str(item.get("category") or "").lower():
-        return False
-    if src and src not in str(item.get("source") or "").lower():
-        return False
+    if kw:
+        tokens = [t for t in kw.split() if t]
+        blob = item.get("search_blob", "")
+        if not all(t in blob for t in tokens):
+            return False
+
+    if cats:
+        item_cat = str(item.get("category") or "").lower()
+        if not any(c in item_cat for c in cats):
+            return False
+
+    if srcs:
+        item_src = str(item.get("source") or "").lower()
+        if not any(s in item_src for s in srcs):
+            return False
+
     if isinstance(days, int) and days > 0:
         cutoff_ts = datetime.now().timestamp() - (days * 86400)
         ts = item["_sort_key"][0]
         if ts > 0 and ts < cutoff_ts:
             return False
+
     return True
 
 
-def fetch_stored_news_items(
+def fetch_stored_news_items_with_total(
     keyword: Optional[str] = None,
-    category: Optional[str] = None,
-    source: Optional[str] = None,
+    category: Optional[Any] = None,
+    source: Optional[Any] = None,
     days: Optional[int] = None,
     limit: Optional[int] = None,
+    sort_desc: bool = True,
     storage_backend: Optional[str] = None,
     sqlite_path: Optional[str] = None,
-) -> List[Dict[str, Any]]:
+) -> Tuple[List[Dict[str, Any]], int]:
     """
-    DB 전체에서 조건(검색어/분야/언론사/기간)으로 먼저 조회한 뒤 최신순으로 정렬하고,
-    Slack UI 한계(MAX_QUERY_FETCH_LIMIT = 100건)까지만 잘라 반환합니다.
-    (예: DB에 10,000건 중 'ai'가 100건이면 검색 후 그 100건을 모두 볼 수 있음)
+    조건에 맞는 전체 기사 목록을 조회한 뒤 (표시할 최대 100건 리스트, 전체 매칭 건수)를 반환합니다.
     """
+    resolved_sqlite = (sqlite_path or "").strip() or DEFAULT_SQLITE_PATH
+    resolved_backend = (storage_backend or "").strip() or "sqlite"
+
     display_cap = MAX_QUERY_FETCH_LIMIT
     if limit is not None and limit > 0:
         display_cap = min(int(limit), MAX_QUERY_FETCH_LIMIT)
 
-    has_any_filter = bool(keyword or category or source or (days and days > 0))
-    db_fetch_limit = DB_SCAN_FALLBACK_LIMIT if has_any_filter else display_cap
+    cat_list = _normalize_str_list(category)
+    src_list = _normalize_str_list(source)
+    single_cat = cat_list[0] if len(cat_list) == 1 else None
+    single_src = src_list[0] if len(src_list) == 1 else None
 
     raw_items: List[Any] = []
     candidate_modules = [
@@ -217,22 +334,22 @@ def fetch_stored_news_items(
                 continue
             try:
                 res = fn(
-                    category=category or None,
+                    category=single_cat,
                     keyword=keyword or None,
-                    source=source or None,
+                    source=single_src,
                     days=days,
-                    limit=db_fetch_limit,
-                    storage_backend=storage_backend,
-                    sqlite_path=sqlite_path,
+                    limit=DB_SCAN_FALLBACK_LIMIT,
+                    storage_backend=resolved_backend,
+                    sqlite_path=resolved_sqlite,
                 )
             except TypeError:
                 try:
                     res = fn(
-                        category=category or None,
+                        category=single_cat,
                         keyword=keyword or None,
-                        source=source or None,
+                        source=single_src,
                         days=days,
-                        limit=db_fetch_limit,
+                        limit=DB_SCAN_FALLBACK_LIMIT,
                     )
                 except Exception:
                     continue
@@ -252,26 +369,61 @@ def fetch_stored_news_items(
         if raw_items:
             break
 
+    if resolved_backend == "sqlite":
+        _cleanup_sqlite_wal_files(resolved_sqlite)
+
     filters = {
         "keyword": keyword,
-        "category": category,
-        "source": source,
+        "categories": cat_list,
+        "sources": src_list,
         "days": days,
     }
     normalized = [_normalize_article_record(item, i) for i, item in enumerate(raw_items)]
     filtered = [it for it in normalized if _matches_filters(it, filters)]
-    filtered.sort(key=lambda x: x["_sort_key"], reverse=True)
-    return filtered[:display_cap]
+    filtered.sort(key=lambda x: x["_sort_key"], reverse=sort_desc)
+
+    total_matched = len(filtered)
+    has_any_filter = bool(keyword or cat_list or src_list or (days and days > 0))
+    if not has_any_filter and resolved_backend == "sqlite":
+        exact_db_total = _count_total_sqlite_records(resolved_sqlite)
+        if exact_db_total is not None and exact_db_total > total_matched:
+            total_matched = exact_db_total
+
+    return filtered[:display_cap], total_matched
 
 
-def _format_active_filters_summary(filters: Dict[str, Any]) -> str:
-    parts: List[str] = ["정렬: `최신순`"]
+def fetch_stored_news_items(
+    keyword: Optional[str] = None,
+    category: Optional[Any] = None,
+    source: Optional[Any] = None,
+    days: Optional[int] = None,
+    limit: Optional[int] = None,
+    storage_backend: Optional[str] = None,
+    sqlite_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    items, _ = fetch_stored_news_items_with_total(
+        keyword=keyword,
+        category=category,
+        source=source,
+        days=days,
+        limit=limit,
+        storage_backend=storage_backend,
+        sqlite_path=sqlite_path,
+    )
+    return items
+
+
+def _format_active_filters_summary(filters: Dict[str, Any], sort_desc: bool = True) -> str:
+    sort_label = "최신순" if sort_desc else "오래된순"
+    parts: List[str] = [f"정렬: `{sort_label}`"]
     if filters.get("keyword"):
         parts.append(f"검색어: `{filters['keyword']}`")
-    if filters.get("category"):
-        parts.append(f"분야: `{filters['category']}`")
-    if filters.get("source"):
-        parts.append(f"언론사: `{filters['source']}`")
+    cats = _normalize_str_list(filters.get("categories") or filters.get("category"))
+    if cats:
+        parts.append(f"분야: `{', '.join(cats)}`")
+    srcs = _normalize_str_list(filters.get("sources") or filters.get("source"))
+    if srcs:
+        parts.append(f"언론사: `{', '.join(srcs)}`")
     if filters.get("days"):
         parts.append(f"기간: `최근 {filters['days']}일`")
     return " | ".join(parts)
@@ -280,6 +432,7 @@ def _format_active_filters_summary(filters: Dict[str, Any]) -> str:
 def build_rss_data_picker_blocks(session: Dict[str, Any]) -> List[Dict[str, Any]]:
     field_idx: int = int(session.get("display_field_idx", 0)) % len(DISPLAY_FIELDS)
     field_key, field_label = DISPLAY_FIELDS[field_idx]
+    sort_desc: bool = bool(session.get("sort_desc", True))
 
     page: int = int(session.get("page", 0))
     selected: List[str] = list(session.get("selected") or [])
@@ -287,16 +440,20 @@ def build_rss_data_picker_blocks(session: Dict[str, Any]) -> List[Dict[str, Any]
     filters: Dict[str, Any] = session.get("filters") or {}
 
     items: List[Dict[str, Any]] = list(session.get("items") or [])
-    max_shown = len(items)
-    total_pages = max(1, math.ceil(max_shown / PAGE_SIZE))
+    shown_total = len(items)
+    db_total = int(session.get("total_matched", shown_total))
+    if db_total < shown_total:
+        db_total = shown_total
+
+    total_pages = max(1, math.ceil(shown_total / PAGE_SIZE))
     page = max(0, min(page, total_pages - 1))
     session["page"] = page
 
     start_idx = page * PAGE_SIZE
     page_items = items[start_idx : start_idx + PAGE_SIZE]
-    shown_in_view = len(page_items)
 
-    filter_summary = _format_active_filters_summary(filters)
+    filter_summary = _format_active_filters_summary(filters, sort_desc=sort_desc)
+    sort_title = "최신순" if sort_desc else "오래된순"
 
     blocks: List[Dict[str, Any]] = [
         {
@@ -304,13 +461,12 @@ def build_rss_data_picker_blocks(session: Dict[str, Any]) -> List[Dict[str, Any]
             "text": {
                 "type": "mrkdwn",
                 "text": (
-                    "*저장 뉴스 조회 선택 (최신순)*\n"
+                    f"*저장 뉴스 조회 선택 ({sort_title})*\n"
                     f"_{SLACK_LIMIT_NOTICE}_\n"
                     f"{filter_summary}"
                 ),
             },
         },
-        # 상단: < 표시 항목(제목/카테고리/언론사/시간/URL/키워드) > + 검색/조건 설정 + 조건 초기화
         {
             "type": "actions",
             "block_id": "rss_data_display_field_bar",
@@ -329,6 +485,11 @@ def build_rss_data_picker_blocks(session: Dict[str, Any]) -> List[Dict[str, Any]
                     "type": "button",
                     "text": {"type": "plain_text", "text": ">"},
                     "action_id": "rss_data_field_next",
+                },
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": f"정렬: {sort_title}"},
+                    "action_id": "rss_data_toggle_sort",
                 },
                 {
                     "type": "button",
@@ -386,7 +547,7 @@ def build_rss_data_picker_blocks(session: Dict[str, Any]) -> List[Dict[str, Any]
             }
         )
 
-    # 하단: < 페이지 > + ( n/최대수 )
+    # 하단: < 페이지 > + ( 나오는 전체 data / 총 data ) 예: ( 100/383 )
     blocks.append(
         {
             "type": "actions",
@@ -409,8 +570,13 @@ def build_rss_data_picker_blocks(session: Dict[str, Any]) -> List[Dict[str, Any]
                 },
                 {
                     "type": "button",
-                    "text": {"type": "plain_text", "text": f"( {shown_in_view}/{max_shown} )"},
+                    "text": {"type": "plain_text", "text": f"( {shown_total}/{db_total} )"},
                     "action_id": "rss_data_count_noop",
+                },
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "현재 페이지 전체선택"},
+                    "action_id": "rss_data_select_page",
                 },
             ],
         }
@@ -431,7 +597,7 @@ def build_rss_data_picker_blocks(session: Dict[str, Any]) -> List[Dict[str, Any]
                 "type": "mrkdwn",
                 "text": (
                     f"*선택된 기사 ({len(selected)}건):* [{selected_preview}]\n"
-                    f"_표시 한계: 최대 {MAX_QUERY_FETCH_LIMIT}건 | {SLACK_LIMIT_NOTICE}_"
+                    f"_표시 건수: {shown_total}건 / 전체 매칭: {db_total}건 | {SLACK_LIMIT_NOTICE}_"
                 ),
             },
         }
@@ -461,7 +627,7 @@ def build_rss_data_picker_blocks(session: Dict[str, Any]) -> List[Dict[str, Any]
 
 
 def open_rss_data_search_modal(body: Dict[str, Any], client: Any) -> None:
-    """DB 전체를 대상으로 검색어와 조건(분야, 언론사, 최근 N일)을 입력하는 모달을 엽니다."""
+    """DB의 실제 카테고리/언론사 목록을 선택 버튼(다중 선택/체크박스)으로 제공하는 모달을 엽니다."""
     trigger_id = body.get("trigger_id")
     channel_id = (body.get("channel") or {}).get("id") or ""
     message_ts = (body.get("message") or {}).get("ts") or ""
@@ -473,6 +639,99 @@ def open_rss_data_search_modal(body: Dict[str, Any], client: Any) -> None:
         if not session or session.get("ts") != message_ts:
             return
         filters = dict(session.get("filters") or {})
+        sqlite_path = session.get("sqlite_path") or DEFAULT_SQLITE_PATH
+        items = list(session.get("items") or [])
+
+    db_cats, db_srcs = _get_available_filter_options(sqlite_path)
+    if not db_cats:
+        db_cats = sorted({it["category"] for it in items if it.get("category")})
+    if not db_srcs:
+        db_srcs = sorted({it["source"] for it in items if it.get("source")})
+
+    selected_cats = set(_normalize_str_list(filters.get("categories") or filters.get("category")))
+    selected_srcs = set(_normalize_str_list(filters.get("sources") or filters.get("source")))
+
+    modal_blocks: List[Dict[str, Any]] = [
+        {
+            "type": "input",
+            "block_id": "rss_data_kw_block",
+            "optional": True,
+            "label": {"type": "plain_text", "text": "검색어 (제목/키워드/내용/URL)"},
+            "element": {
+                "type": "plain_text_input",
+                "action_id": "rss_data_kw_input",
+                "initial_value": str(filters.get("keyword") or ""),
+                "placeholder": {"type": "plain_text", "text": "예: AI 반도체 (공백으로 여러 단어 검색)"},
+            },
+        },
+    ]
+
+    if db_cats:
+        cat_options = [
+            {"text": {"type": "plain_text", "text": c[:75]}, "value": c}
+            for c in db_cats[:100]
+        ]
+        cat_init = [opt for opt in cat_options if opt["value"] in selected_cats]
+        cat_element: Dict[str, Any] = {
+            "type": "checkboxes" if len(cat_options) <= 10 else "multi_static_select",
+            "action_id": "rss_data_cat_select",
+            "options": cat_options,
+        }
+        if cat_element["type"] == "multi_static_select":
+            cat_element["placeholder"] = {"type": "plain_text", "text": "카테고리를 선택하세요 (복수 선택 가능)"}
+        if cat_init:
+            cat_element["initial_options"] = cat_init
+
+        modal_blocks.append(
+            {
+                "type": "input",
+                "block_id": "rss_data_cat_block",
+                "optional": True,
+                "label": {"type": "plain_text", "text": "카테고리 선택 (복수 선택 가능)"},
+                "element": cat_element,
+            }
+        )
+
+    if db_srcs:
+        src_options = [
+            {"text": {"type": "plain_text", "text": s[:75]}, "value": s}
+            for s in db_srcs[:100]
+        ]
+        src_init = [opt for opt in src_options if opt["value"] in selected_srcs]
+        src_element: Dict[str, Any] = {
+            "type": "checkboxes" if len(src_options) <= 10 else "multi_static_select",
+            "action_id": "rss_data_src_select",
+            "options": src_options,
+        }
+        if src_element["type"] == "multi_static_select":
+            src_element["placeholder"] = {"type": "plain_text", "text": "언론사를 선택하세요 (복수 선택 가능)"}
+        if src_init:
+            src_element["initial_options"] = src_init
+
+        modal_blocks.append(
+            {
+                "type": "input",
+                "block_id": "rss_data_src_block",
+                "optional": True,
+                "label": {"type": "plain_text", "text": "언론사 선택 (복수 선택 가능)"},
+                "element": src_element,
+            }
+        )
+
+    modal_blocks.append(
+        {
+            "type": "input",
+            "block_id": "rss_data_days_block",
+            "optional": True,
+            "label": {"type": "plain_text", "text": "최근 N일 이내 (숫자)"},
+            "element": {
+                "type": "plain_text_input",
+                "action_id": "rss_data_days_input",
+                "initial_value": str(filters.get("days") or ""),
+                "placeholder": {"type": "plain_text", "text": "예: 3 (비우면 전체 기간)"},
+            },
+        }
+    )
 
     client.views_open(
         trigger_id=trigger_id,
@@ -486,56 +745,7 @@ def open_rss_data_search_modal(body: Dict[str, Any], client: Any) -> None:
             "title": {"type": "plain_text", "text": "저장 뉴스 검색 및 조건"},
             "submit": {"type": "plain_text", "text": "검색 적용"},
             "close": {"type": "plain_text", "text": "취소"},
-            "blocks": [
-                {
-                    "type": "input",
-                    "block_id": "rss_data_kw_block",
-                    "optional": True,
-                    "label": {"type": "plain_text", "text": "검색어 (제목/키워드/내용/URL)"},
-                    "element": {
-                        "type": "plain_text_input",
-                        "action_id": "rss_data_kw_input",
-                        "initial_value": str(filters.get("keyword") or ""),
-                        "placeholder": {"type": "plain_text", "text": "예: AI, 반도체, 금리"},
-                    },
-                },
-                {
-                    "type": "input",
-                    "block_id": "rss_data_cat_block",
-                    "optional": True,
-                    "label": {"type": "plain_text", "text": "카테고리 조건 (category)"},
-                    "element": {
-                        "type": "plain_text_input",
-                        "action_id": "rss_data_cat_input",
-                        "initial_value": str(filters.get("category") or ""),
-                        "placeholder": {"type": "plain_text", "text": "예: AI/테크, 경제, 정치"},
-                    },
-                },
-                {
-                    "type": "input",
-                    "block_id": "rss_data_src_block",
-                    "optional": True,
-                    "label": {"type": "plain_text", "text": "언론사 조건 (source)"},
-                    "element": {
-                        "type": "plain_text_input",
-                        "action_id": "rss_data_src_input",
-                        "initial_value": str(filters.get("source") or ""),
-                        "placeholder": {"type": "plain_text", "text": "예: AITIMES, 연합/경제"},
-                    },
-                },
-                {
-                    "type": "input",
-                    "block_id": "rss_data_days_block",
-                    "optional": True,
-                    "label": {"type": "plain_text", "text": "최근 N일 이내 (숫자)"},
-                    "element": {
-                        "type": "plain_text_input",
-                        "action_id": "rss_data_days_input",
-                        "initial_value": str(filters.get("days") or ""),
-                        "placeholder": {"type": "plain_text", "text": "예: 3 (비우면 전체 기간)"},
-                    },
-                },
-            ],
+            "blocks": modal_blocks,
         },
     )
 
@@ -558,9 +768,13 @@ def handle_rss_data_search_modal_submit(body: Dict[str, Any], client: Any) -> Di
                 ((values.get(block_id) or {}).get(action_id) or {}).get("value") or ""
             ).strip()
 
+        def _selected_vals(block_id: str, action_id: str) -> List[str]:
+            opts = ((values.get(block_id) or {}).get(action_id) or {}).get("selected_options") or []
+            return [str(o.get("value")).strip() for o in opts if o.get("value")]
+
         kw = _val("rss_data_kw_block", "rss_data_kw_input")
-        cat = _val("rss_data_cat_block", "rss_data_cat_input")
-        src = _val("rss_data_src_block", "rss_data_src_input")
+        cats = _selected_vals("rss_data_cat_block", "rss_data_cat_select")
+        srcs = _selected_vals("rss_data_src_block", "rss_data_src_select")
         days_raw = _val("rss_data_days_block", "rss_data_days_input")
 
         days_val: Optional[int] = None
@@ -582,23 +796,25 @@ def handle_rss_data_search_modal_submit(body: Dict[str, Any], client: Any) -> Di
 
             session["filters"] = {
                 "keyword": kw or None,
-                "category": cat or None,
-                "source": src or None,
+                "categories": cats,
+                "sources": srcs,
                 "days": days_val,
             }
             session["page"] = 0
             session["selected"] = []
 
-            # DB 전체에서 검색어/조건으로 재조회 (최신순 최대 100건)
-            session["items"] = fetch_stored_news_items(
+            fetched_items, total_matched = fetch_stored_news_items_with_total(
                 keyword=kw or None,
-                category=cat or None,
-                source=src or None,
+                category=cats,
+                source=srcs,
                 days=days_val,
                 limit=MAX_QUERY_FETCH_LIMIT,
+                sort_desc=bool(session.get("sort_desc", True)),
                 storage_backend=session.get("storage_backend"),
                 sqlite_path=session.get("sqlite_path"),
             )
+            session["items"] = fetched_items
+            session["total_matched"] = total_matched
 
             blocks = build_rss_data_picker_blocks(session)
 
@@ -618,35 +834,44 @@ def open_rss_data_picker(
     channel_id: str,
     client: Any,
     keyword: Optional[str] = None,
-    category: Optional[str] = None,
-    source: Optional[str] = None,
+    category: Optional[Any] = None,
+    source: Optional[Any] = None,
     days: Optional[int] = None,
     storage_backend: Optional[str] = None,
     sqlite_path: Optional[str] = None,
 ) -> None:
-    items = fetch_stored_news_items(
+    resolved_sqlite = (sqlite_path or "").strip() or DEFAULT_SQLITE_PATH
+    resolved_backend = (storage_backend or "").strip() or "sqlite"
+
+    cat_list = _normalize_str_list(category)
+    src_list = _normalize_str_list(source)
+
+    items, total_matched = fetch_stored_news_items_with_total(
         keyword=keyword,
-        category=category,
-        source=source,
+        category=cat_list,
+        source=src_list,
         days=days,
         limit=MAX_QUERY_FETCH_LIMIT,
-        storage_backend=storage_backend,
-        sqlite_path=sqlite_path,
+        sort_desc=True,
+        storage_backend=resolved_backend,
+        sqlite_path=resolved_sqlite,
     )
 
     session: Dict[str, Any] = {
         "channel": channel_id,
         "ts": None,
-        "display_field_idx": 0,  # 0: 제목, 1: 카테고리, 2: 언론사, 3: 시간, 4: URL, 5: 키워드
+        "display_field_idx": 0,
+        "sort_desc": True,
         "page": 0,
         "selected": [],
         "items": items,
-        "storage_backend": storage_backend,
-        "sqlite_path": sqlite_path,
+        "total_matched": total_matched,
+        "storage_backend": resolved_backend,
+        "sqlite_path": resolved_sqlite,
         "filters": {
             "keyword": keyword,
-            "category": category,
-            "source": source,
+            "categories": cat_list,
+            "sources": src_list,
             "days": days,
         },
     }
@@ -690,26 +915,60 @@ def handle_rss_data_picker_action(
                 DISPLAY_FIELDS
             )
 
+        elif action_id == "rss_data_toggle_sort":
+            new_sort_desc = not bool(session.get("sort_desc", True))
+            session["sort_desc"] = new_sort_desc
+            session["page"] = 0
+            filters = session.get("filters") or {}
+            fetched_items, total_matched = fetch_stored_news_items_with_total(
+                keyword=filters.get("keyword"),
+                category=filters.get("categories"),
+                source=filters.get("sources"),
+                days=filters.get("days"),
+                limit=MAX_QUERY_FETCH_LIMIT,
+                sort_desc=new_sort_desc,
+                storage_backend=session.get("storage_backend"),
+                sqlite_path=session.get("sqlite_path"),
+            )
+            session["items"] = fetched_items
+            session["total_matched"] = total_matched
+
         elif action_id == "rss_data_reset_filters":
             session["filters"] = {
                 "keyword": None,
-                "category": None,
-                "source": None,
+                "categories": [],
+                "sources": [],
                 "days": None,
             }
             session["page"] = 0
             session["selected"] = []
-            session["items"] = fetch_stored_news_items(
+            fetched_items, total_matched = fetch_stored_news_items_with_total(
                 limit=MAX_QUERY_FETCH_LIMIT,
+                sort_desc=bool(session.get("sort_desc", True)),
                 storage_backend=session.get("storage_backend"),
                 sqlite_path=session.get("sqlite_path"),
             )
+            session["items"] = fetched_items
+            session["total_matched"] = total_matched
 
         elif action_id == "rss_data_page_prev":
             session["page"] = (int(session.get("page", 0)) - 1) % total_pages
 
         elif action_id == "rss_data_page_next":
             session["page"] = (int(session.get("page", 0)) + 1) % total_pages
+
+        elif action_id == "rss_data_select_page":
+            start_idx = int(session.get("page", 0)) * PAGE_SIZE
+            page_uids = [it["uid"] for it in items[start_idx : start_idx + PAGE_SIZE]]
+            existing = list(session.get("selected") or [])
+            existing_set = set(existing)
+            if all(uid in existing_set for uid in page_uids):
+                session["selected"] = [uid for uid in existing if uid not in set(page_uids)]
+            else:
+                for uid in page_uids:
+                    if uid not in existing_set:
+                        existing.append(uid)
+                session["selected"] = existing
 
         elif action_id == "rss_data_checkboxes":
             start_idx = int(session.get("page", 0)) * PAGE_SIZE
@@ -747,8 +1006,9 @@ def handle_rss_data_picker_action(
                     f"{idx}. *[{art['source']}/{art['category']}]* {art['title']}{time_part} {url_part}{summary_short}"
                 )
 
+            sort_title = "최신순" if session.get("sort_desc", True) else "오래된순"
             result_text = (
-                f"*선택된 뉴스 ({len(chosen)}건, 최신순)*\n"
+                f"*선택된 뉴스 ({len(chosen)}건, {sort_title})*\n"
                 f"_{SLACK_LIMIT_NOTICE}_\n\n"
                 + "\n".join(lines)
             )
