@@ -910,6 +910,143 @@ def rebuild_neon_with_unified_db(
         "tables": tables,
     }
 
+def delete_news_records(
+        self,
+        *,
+        issue_ids: Optional[list[int]] = None,
+        perspective_ids: Optional[list[int]] = None,
+        urls: Optional[list[str]] = None,
+        keyword: Optional[str] = None,
+        category: Optional[str] = None,
+        source: Optional[str] = None,
+        delete_all: bool = False,
+    ) -> dict[str, int]:
+        """조건 또는 대상 목록에 따라 news_perspectives / news_issues 레코드를 삭제합니다."""
+        self.init_db()
+        p_ids = [int(x) for x in (perspective_ids or []) if x is not None and str(x).strip().isdigit()]
+        i_ids = [int(x) for x in (issue_ids or []) if x is not None and str(x).strip().isdigit()]
+        clean_urls = [str(u).strip() for u in (urls or []) if u and str(u).strip()]
+        kw = (keyword or "").strip()
+        cat = (category or "").strip()
+        src = (source or "").strip()
+
+        deleted_perspectives = 0
+        deleted_issues = 0
+
+        conn = self._connect_sqlite() if self.backend == "sqlite" else self._connect_postgres()
+        try:
+            cur = conn.cursor()
+
+            if delete_all:
+                cur.execute(self._sql("DELETE FROM news_perspectives"))
+                deleted_perspectives += int(cur.rowcount or 0)
+                cur.execute(self._sql("DELETE FROM news_issues"))
+                deleted_issues += int(cur.rowcount or 0)
+                conn.commit()
+                return {
+                    "deleted_issues": deleted_issues,
+                    "deleted_perspectives": deleted_perspectives,
+                }
+
+            for pid in p_ids:
+                cur.execute(self._sql("DELETE FROM news_perspectives WHERE id = ?"), (pid,))
+                deleted_perspectives += int(cur.rowcount or 0)
+
+            for u in clean_urls:
+                cur.execute(self._sql("DELETE FROM news_perspectives WHERE url = ?"), (u,))
+                deleted_perspectives += int(cur.rowcount or 0)
+
+            for iid in i_ids:
+                cur.execute(self._sql("DELETE FROM news_issues WHERE id = ?"), (iid,))
+                deleted_issues += int(cur.rowcount or 0)
+
+            if kw:
+                pattern = f"%{kw}%"
+                cur.execute(
+                    self._sql(
+                        """
+                        DELETE FROM news_perspectives
+                        WHERE title LIKE ?
+                           OR summary_facts LIKE ?
+                           OR author_opinion LIKE ?
+                           OR raw_content LIKE ?
+                           OR url LIKE ?
+                        """
+                    ),
+                    (pattern, pattern, pattern, pattern, pattern),
+                )
+                deleted_perspectives += int(cur.rowcount or 0)
+
+                cur.execute(
+                    self._sql(
+                        """
+                        DELETE FROM news_issues
+                        WHERE issue_title LIKE ?
+                           OR representative_summary LIKE ?
+                           OR keywords LIKE ?
+                        """
+                    ),
+                    (pattern, pattern, pattern),
+                )
+                deleted_issues += int(cur.rowcount or 0)
+
+            if cat:
+                cur.execute(
+                    self._sql(
+                        """
+                        DELETE FROM news_issues
+                        WHERE category_id IN (
+                            SELECT id FROM categories WHERE name = ? OR name LIKE ?
+                        )
+                        """
+                    ),
+                    (cat, f"%{cat}%"),
+                )
+                deleted_issues += int(cur.rowcount or 0)
+
+            if src:
+                cur.execute(
+                    self._sql(
+                        """
+                        DELETE FROM news_perspectives
+                        WHERE source_id IN (
+                            SELECT id FROM sources WHERE name = ? OR name LIKE ?
+                        )
+                        """
+                    ),
+                    (src, f"%{src}%"),
+                )
+                deleted_perspectives += int(cur.rowcount or 0)
+
+            # 관점이 하나도 남지 않은 고아 이슈 정리
+            cur.execute(
+                self._sql(
+                    """
+                    DELETE FROM news_issues
+                    WHERE id NOT IN (
+                        SELECT DISTINCT issue_id FROM news_perspectives WHERE issue_id IS NOT NULL
+                    )
+                    """
+                )
+            )
+            deleted_issues += int(cur.rowcount or 0)
+
+            conn.commit()
+            return {
+                "deleted_issues": deleted_issues,
+                "deleted_perspectives": deleted_perspectives,
+            }
+        except Exception:
+            rollback_fn = getattr(conn, "rollback", None)
+            if callable(rollback_fn):
+                try:
+                    rollback_fn()
+                except Exception:
+                    pass
+            raise
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     try:

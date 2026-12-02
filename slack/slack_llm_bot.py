@@ -56,21 +56,25 @@ from slack.news_mcp.schedule_worker import (
 from slack.news_mcp.slack_news_mcp_server import (
     collect_rss_for_slack_tool,
     collect_selected_rss_for_slack,
+    execute_news_delete_for_slack_tool,
+    execute_sqlite_export_for_slack_tool,
     get_sqlite_file_info_for_slack_tool,
     get_storage_stats_for_slack_tool,
     get_storage_status_for_slack_tool,
     open_stored_news_picker_for_slack_tool,
+    request_news_delete_confirmation_for_slack_tool,
+    request_sqlite_export_confirmation_for_slack_tool,
     reset_slack_runtime_context,
     set_slack_runtime_context,
     set_storage_backend_for_slack_tool,
     sync_postgres_to_sqlite_for_slack_tool,
     sync_sqlite_to_postgres_for_slack_tool,
 )
+from slack.news_mcp.sqlite_delete_confirm_ui import handle_sqlite_delete_action
 from slack.news_mcp.sqlite_export_confirm_ui import (
     FILENAME_MODAL_CALLBACK_ID,
     handle_sqlite_export_action,
     handle_sqlite_export_filename_modal_submit,
-    start_sqlite_export_confirmation,
 )
 from slack.quiz_handler import (
     handle_quiz_db_manage,
@@ -80,7 +84,7 @@ from slack.quiz_handler import (
     handle_quiz_ui_submit,
     try_handle_quiz_thread_reply,
 )
-from slack.storage_file_ops import handle_delete_news_action, process_slack_files
+from slack.news_mcp.storage_file_ops import process_slack_files
 
 load_dotenv()
 
@@ -117,13 +121,6 @@ _STORAGE_MCP_TOOLS = {
     "sync_sqlite_to_postgres",
     "sync_postgres_to_sqlite",
 }
-
-
-def _run_actual_sqlite_export(payload: dict) -> str:
-    # 기존 get_sqlite_file_info / 내보내기 로직을 여기에 연결
-    articles = payload.get("articles") or []
-    backend = payload.get("storage_backend")
-    return f"✅ 추출 완료: 백엔드=`{backend}`, 추출 건수=`{len(articles)}건`"
 
 
 def _clean_mention_text(text: str) -> str:
@@ -287,10 +284,12 @@ def _try_handle_storage_mcp_tool(
             return True
 
         if tool_name == "get_sqlite_file_info":
-            start_sqlite_export_confirmation(
+            request_sqlite_export_confirmation_for_slack_tool(
+                tool_args=args,
+                storage_backend=args.get("storage_backend"),
+                sqlite_path=args.get("sqlite_path"),
                 channel_id=channel_id,
                 client=client,
-                tool_args=args,
             )
             return True
 
@@ -634,12 +633,24 @@ def handle_mention(event, say, client):
         return
 
     if tool == "delete_news_records":
-        handle_delete_news_action(
-            user_text=user_text,
-            chosen=chosen,
+        token = set_slack_runtime_context(
+            channel_id=channel_id,
+            client=client,
             say=say,
+            thread_ts=event.get("thread_ts"),
             mcp_tools=mcp_tools,
         )
+        try:
+            request_news_delete_confirmation_for_slack_tool(
+                user_text=user_text,
+                tool_args=args,
+                storage_backend=args.get("storage_backend"),
+                sqlite_path=args.get("sqlite_path"),
+                channel_id=channel_id,
+                client=client,
+            )
+        finally:
+            reset_slack_runtime_context(token)
         return
 
     if tool == "run_rss_by_request":
@@ -762,6 +773,7 @@ def handle_mention(event, say, client):
             reset_slack_runtime_context(token)
         return
 
+
 @app.view(FILENAME_MODAL_CALLBACK_ID)
 def handle_sqlite_export_filename_view(ack, body, client):
     result = handle_sqlite_export_filename_modal_submit(body=body, client=client)
@@ -769,6 +781,7 @@ def handle_sqlite_export_filename_view(ack, body, client):
         ack(**result)
     else:
         ack()
+
 
 @app.action("quiz_choice_select")
 def handle_quiz_radio_select(ack):
@@ -962,7 +975,19 @@ def handle_sqlite_export_actions(ack, body, client):
         action_id=action_id,
         body=body,
         client=client,
-        execute_export_fn=_run_actual_sqlite_export,
+        execute_export_fn=execute_sqlite_export_for_slack_tool,
+    )
+
+
+@app.action(re.compile(r"^sqlite_delete_"))
+def handle_sqlite_delete_actions(ack, body, client):
+    ack()
+    action_id = ((body.get("actions") or [{}])[0]).get("action_id") or ""
+    handle_sqlite_delete_action(
+        action_id=action_id,
+        body=body,
+        client=client,
+        execute_delete_fn=execute_news_delete_for_slack_tool,
     )
 
 

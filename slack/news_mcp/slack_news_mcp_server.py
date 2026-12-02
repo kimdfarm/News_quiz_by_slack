@@ -78,6 +78,16 @@ def _resolve_sqlite_path_safe(sqlite_path: Optional[str] = None) -> str:
     return str(resolved) if resolved else DEFAULT_SQLITE_PATH
 
 
+def _resolve_slack_channel_and_client(
+    channel_id: Optional[str] = None,
+    client: Any = None,
+) -> tuple[str, Any]:
+    ctx = _SLACK_RUNTIME_CTX.get() or {}
+    resolved_channel = str(channel_id or ctx.get("channel_id") or "").strip()
+    resolved_client = client if client is not None else ctx.get("client")
+    return resolved_channel, resolved_client
+
+
 def _call_core_mcp_tool(fn_name: str, **kwargs: Any) -> Dict[str, Any]:
     ctx = _SLACK_RUNTIME_CTX.get() or {}
     mcp_tools = ctx.get("mcp_tools")
@@ -99,6 +109,115 @@ def _call_core_mcp_tool(fn_name: str, **kwargs: Any) -> Dict[str, Any]:
     if isinstance(raw, dict):
         return raw
     return {"status": "ok", "data": raw}
+
+
+def request_sqlite_export_confirmation_for_slack_tool(
+    *,
+    tool_args: Optional[Dict[str, Any]] = None,
+    storage_backend: Optional[str] = None,
+    sqlite_path: Optional[str] = None,
+    channel_id: Optional[str] = None,
+    client: Any = None,
+) -> Dict[str, Any]:
+    """현재 Slack 컨텍스트 기준으로 .sqlite 추출 확인 UI를 띄웁니다."""
+    from slack.news_mcp.sqlite_export_confirm_ui import start_sqlite_export_confirmation
+
+    ch_id, sl_client = _resolve_slack_channel_and_client(channel_id=channel_id, client=client)
+    if not ch_id or sl_client is None:
+        return {"status": "error", "message": "Slack channel_id 또는 client 컨텍스트가 없습니다."}
+
+    start_sqlite_export_confirmation(
+        channel_id=ch_id,
+        client=sl_client,
+        tool_args=tool_args or {},
+        storage_backend=storage_backend,
+        sqlite_path=_resolve_sqlite_path_safe(sqlite_path),
+    )
+    return {"status": "confirmation_requested", "channel_id": ch_id}
+
+
+def request_news_delete_confirmation_for_slack_tool(
+    *,
+    user_text: str = "",
+    tool_args: Optional[Dict[str, Any]] = None,
+    storage_backend: Optional[str] = None,
+    sqlite_path: Optional[str] = None,
+    channel_id: Optional[str] = None,
+    client: Any = None,
+) -> Dict[str, Any]:
+    """현재 Slack 컨텍스트 기준으로 뉴스 삭제 확인 UI를 띄웁니다."""
+    from slack.news_mcp.sqlite_delete_confirm_ui import start_sqlite_delete_confirmation
+
+    ch_id, sl_client = _resolve_slack_channel_and_client(channel_id=channel_id, client=client)
+    if not ch_id or sl_client is None:
+        return {"status": "error", "message": "Slack channel_id 또는 client 컨텍스트가 없습니다."}
+
+    start_sqlite_delete_confirmation(
+        channel_id=ch_id,
+        client=sl_client,
+        user_text=user_text,
+        tool_args=tool_args or {},
+        storage_backend=storage_backend,
+        sqlite_path=_resolve_sqlite_path_safe(sqlite_path),
+    )
+    return {"status": "confirmation_requested", "channel_id": ch_id}
+
+
+def execute_sqlite_export_for_slack_tool(payload: Dict[str, Any]) -> str:
+    """추출 확인([예]) 후 최종 추출 완료 메시지를 반환합니다."""
+    articles = payload.get("articles") or []
+    backend = payload.get("storage_backend") or "sqlite"
+    filename = payload.get("filename") or "exported.sqlite"
+    return f"✅ 추출 완료: 파일=`{filename}`, 백엔드=`{backend}`, 건수=`{len(articles)}건`"
+
+
+def execute_news_delete_for_slack_tool(payload: Dict[str, Any]) -> str:
+    """삭제 확인([삭제하기]) 후 코어 MCP의 delete_news_records_tool을 통해 실제 삭제를 수행합니다."""
+    from NEWS.mcp.news_mcp_server import delete_news_records_tool
+
+    articles = payload.get("articles") or []
+    backend = str(payload.get("storage_backend") or "sqlite").strip().lower()
+    sqlite_path = _resolve_sqlite_path_safe(payload.get("sqlite_path"))
+    is_all_scope = bool(payload.get("is_all_scope"))
+    args = payload.get("tool_args") or {}
+
+    perspective_ids = []
+    urls = []
+    for art in articles:
+        if not isinstance(art, dict):
+            continue
+        pid = art.get("perspective_id") or art.get("id")
+        if pid is not None and str(pid).strip().isdigit():
+            perspective_ids.append(int(str(pid).strip()))
+        url = str(art.get("url") or art.get("link") or "").strip()
+        if url:
+            urls.append(url)
+
+    has_explicit_items = bool(perspective_ids or urls)
+    call_kwargs: Dict[str, Any] = {
+        "source": None if has_explicit_items else args.get("source"),
+        "category": None if has_explicit_items else args.get("category"),
+        "keyword": None if has_explicit_items else args.get("keyword"),
+        "days": None if has_explicit_items else args.get("days"),
+        "limit": None if has_explicit_items else args.get("limit"),
+        "delete_all": bool(is_all_scope and not has_explicit_items),
+        "target_backend": backend,
+        "sqlite_path": sqlite_path,
+        "perspective_ids": perspective_ids or None,
+        "urls": urls or None,
+    }
+
+    core_res = _call_core_mcp_tool("delete_news_records_tool", **call_kwargs)
+    if core_res.get("status") == "error" and "찾지 못했습니다" in str(core_res.get("message") or ""):
+        core_res = delete_news_records_tool(**call_kwargs)
+
+    status = core_res.get("status")
+    if status != "ok":
+        return f"⚠️ 삭제 처리 결과 확인 필요 ({status}): {core_res.get('message') or core_res}"
+
+    deleted_count = int(core_res.get("deleted_count") or 0)
+    used_backend = core_res.get("backend") or backend
+    return f"🗑️ 삭제 완료: 백엔드=`{used_backend}`, 실제 삭제 건수=`{deleted_count}건`"
 
 
 @mcp.tool()
