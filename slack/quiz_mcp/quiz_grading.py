@@ -1,0 +1,724 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+import re
+from typing import Any, Dict, List, Optional
+import uuid
+
+from langchain_core.messages import HumanMessage
+
+from QUIZ.quiz_semantic_classifier import is_rebuttal_semantic
+from QUIZ.types import get_quiz_type_spec
+from slack.llm_router import extract_json, invoke_llm_with_fallback
+from slack.quiz_mcp.quiz_common import (
+    attach_top_level_source_urls,
+    extract_urls_from_record,
+    is_duplicate_submission,
+    quiz_dbms,
+)
+
+
+def _extract_choice_numbers(user_answer: str, max_choices: int) -> List[int]:
+    csat_spec = get_quiz_type_spec("csat_passage_set")
+    extractor = csat_spec.get("extract_choice_numbers")
+    if callable(extractor):
+        return extractor(user_answer, max_choices=max_choices)
+
+    circle_nums = csat_spec.get("circle_nums") or [
+        "①",
+        "②",
+        "③",
+        "④",
+        "⑤",
+        "⑥",
+        "⑦",
+        "⑧",
+        "⑨",
+        "⑩",
+    ]
+    limit_n = max(1, min(int(max_choices or len(circle_nums)), len(circle_nums)))
+    s = (user_answer or "").strip()
+    found: List[int] = []
+    for idx, sym in enumerate(circle_nums[:limit_n], 1):
+        if sym in s and idx not in found:
+            found.append(idx)
+    for m in re.finditer(r"(?:^|[^\d])([1-9]|10)(?:\s*번|[^\d]|$)", s):
+        num = int(m.group(1))
+        if 1 <= num <= limit_n and num not in found:
+            found.append(num)
+    return sorted(found)
+
+
+def _generate_dynamic_mc_feedback(ctx: Dict[str, Any]) -> Optional[str]:
+    """사용자가 고른 선지와 정답 선지를 대조해 매번 동적인 맞춤형 해설을 한국어로 생성합니다."""
+    quiz_record: Dict[str, Any] = ctx.get("quiz_record") or {}
+    q: Dict[str, Any] = ctx.get("question") or {}
+    choices: List[str] = ctx.get("choices") or []
+    chosen_indices: List[int] = ctx.get("chosen_indices") or []
+    answer_indices: List[int] = ctx.get("answer_indices") or []
+    is_correct: bool = bool(ctx.get("is_correct"))
+
+    chosen_items = [
+        choices[i - 1] for i in chosen_indices if 1 <= i <= len(choices)
+    ]
+    answer_items = [
+        choices[i - 1] for i in answer_indices if 1 <= i <= len(choices)
+    ]
+
+    prompt = (
+        "당신은 한국어 객관식 퀴즈 채점 피드백 작성자입니다. 반드시 한국어로만"
+        " 답하세요.\n"
+        "사용자가 실제로 선택한 선지와 정답 선지를 지문 및 기본 해설에 근거해"
+        " 직접 대조하여, '당신이 선택한 ~는 ~한 이유 때문에 맞습니다/틀렸습니다'"
+        " 형태로 간결하고 정확하게 작성하세요.\n"
+        "'나머지 선택지는 ~' 같은 뭉뚱그린 표현은 쓰지 말고, 사용자가 고른"
+        " 선택지의 구체적 내용과 정답 근거를 바로 연결하세요.\n\n"
+        f"지문:\n{str(quiz_record.get('passage') or '')[:1400]}\n\n"
+        f"문항: {q.get('stem') or ''}\n"
+        f"전체 선택지: {json.dumps(choices, ensure_ascii=False)}\n"
+        f"사용자가 선택한 선지: {json.dumps(chosen_items, ensure_ascii=False)}\n"
+        f"정답 선지: {json.dumps(answer_items, ensure_ascii=False)}\n"
+        f"정답 여부: {'정답' if is_correct else '오답'}\n"
+        f"참고 해설: {q.get('explanation') or ''}\n\n"
+        "한국어 피드백 텍스트만 2~4문장으로 출력하세요:"
+    )
+    resp = invoke_llm_with_fallback(
+        messages=[HumanMessage(content=prompt)],
+        temperature=0.35,
+        max_tokens=3200,
+        prefer_local=False,
+    )
+    return (resp or "").strip() or None
+
+
+def grade_multiple_choice_deterministic(
+    quiz_record: Dict[str, Any],
+    selected_indices: Optional[List[int]],
+    raw_user_text: str,
+    user_id: str,
+) -> str:
+    spec = get_quiz_type_spec(quiz_record.get("question_type") or "")
+    csat_spec = get_quiz_type_spec("csat_passage_set")
+    grader = (
+        spec.get("grade_mc")
+        if callable(spec.get("grade_mc"))
+        else csat_spec.get("grade_mc")
+    )
+    if callable(grader):
+        try:
+            return grader(
+                quiz_record=quiz_record,
+                selected_indices=selected_indices,
+                raw_user_text=raw_user_text,
+                user_id=user_id,
+                dynamic_feedback_fn=_generate_dynamic_mc_feedback,
+            )
+        except TypeError:
+            return grader(
+                quiz_record=quiz_record,
+                selected_indices=selected_indices,
+                raw_user_text=raw_user_text,
+                user_id=user_id,
+            )
+
+    q = (quiz_record.get("questions") or [{}])[0]
+    choices = q.get("choices") or []
+    n_cnt = len(choices)
+    raw_ans_indices = q.get("answer_indices")
+    ans_indices = (
+        sorted({int(x) for x in raw_ans_indices if 1 <= int(x) <= n_cnt})
+        if isinstance(raw_ans_indices, list) and raw_ans_indices
+        else ([1] if n_cnt >= 1 else [])
+    )
+    chosen_list = (
+        sorted({int(x) for x in selected_indices if 1 <= int(x) <= n_cnt})
+        if selected_indices is not None
+        else _extract_choice_numbers(raw_user_text, max_choices=n_cnt)
+    )
+    is_correct = chosen_list == ans_indices
+    chosen_labels = ", ".join(choices[i - 1] for i in chosen_list)
+    ans_labels = ", ".join(choices[i - 1] for i in ans_indices)
+    return (
+        f"<@{user_id}> 님의 답: *{chosen_labels}* | "
+        f"{'⭕ 정답입니다!' if is_correct else f'❌ 오답입니다. 정답: *{ans_labels}*'}"
+    )
+
+
+def _grade_thread_submission(
+    quiz_record: Dict[str, Any], user_answer: str, user_id: str
+) -> str:
+    q = (quiz_record.get("questions") or [{}])[0]
+    choices = q.get("choices") or []
+    is_mc = bool(choices) and not bool(quiz_record.get("is_essay"))
+
+    if is_mc:
+        return grade_multiple_choice_deterministic(
+            quiz_record=quiz_record,
+            selected_indices=None,
+            raw_user_text=user_answer,
+            user_id=user_id,
+        )
+
+    ls_project = (quiz_record.get("langsmith") or {}).get("project_name")
+    if ls_project:
+        os.environ["LANGCHAIN_TRACING_V2"] = "true"
+        os.environ["LANGCHAIN_PROJECT"] = ls_project
+
+    rubric = quiz_record.get("rubric") or []
+    prompt = (
+        "당신은 한국어 서술형 퀴즈 루브릭 채점관입니다. 반드시 한국어로"
+        " JSON만 답하세요.\n"
+        "중요 규칙: is_true가 false이면 reason에 절대 '정답입니다', '일치합니다'"
+        " 같은 표현을 쓰지 마세요.\n"
+        f"문항: {q.get('stem')}\n"
+        f"모범 핵심 요지: {q.get('answer')}\n"
+        f"채점 기준: {json.dumps(rubric, ensure_ascii=False)}\n"
+        f"제출자(<@{user_id}>) 답안: {user_answer}\n\n"
+        '출력 형식: {"is_true": true, "score_text": "기준 충족/미충족",'
+        ' "reason": "판별 이유", "missing": []}'
+    )
+    raw = (
+        invoke_llm_with_fallback(
+            messages=[HumanMessage(content=prompt)],
+            temperature=0.1,
+            max_tokens=3200,
+            prefer_local=False,
+        )
+        or ""
+    )
+    parsed = extract_json(raw)
+    if not parsed:
+        m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        try:
+            parsed = (
+                json.loads(m.group(0))
+                if m
+                else {"is_true": False, "reason": raw.strip()}
+            )
+        except Exception:
+            parsed = {"is_true": False, "reason": raw.strip()}
+
+    verdict_label = (
+        "참 (기준 충족)" if parsed.get("is_true") else "거짓 (기준 미충족)"
+    )
+    lines = [
+        (
+            f"<@{user_id}> 답안 판별: *{verdict_label}* "
+            f"({parsed.get('score_text', '')})"
+        ),
+        f"• 근거: {parsed.get('reason', '')}",
+    ]
+    if parsed.get("missing"):
+        lines.append(
+            f"• 보완할 점: {', '.join(str(x) for x in parsed['missing'])}"
+        )
+    return "\n".join(lines)
+
+
+def _format_requested_quiz_extras(
+    quiz_record: Dict[str, Any], req_text: str
+) -> Optional[str]:
+    low = req_text.lower()
+    want_rubric = any(
+        k in low
+        for k in (
+            "채점 기준",
+            "채점기준",
+            "루브릭",
+            "기준 보여",
+            "기준 알려",
+            "기준도",
+        )
+    )
+    want_sources = any(
+        k in low
+        for k in (
+            "참고 기사",
+            "참고자료",
+            "참고 자료",
+            "기사 보여",
+            "기사 알려",
+            "출처",
+            "링크",
+            "원본",
+            "참고도",
+        )
+    )
+
+    if not want_rubric and not want_sources:
+        return None
+
+    parts: List[str] = []
+    if want_sources:
+        disp_limit = int(
+            quiz_record.get("source_display_limit")
+            or len(quiz_record.get("source_excerpts") or [])
+            or 1
+        )
+        excerpts = (quiz_record.get("source_excerpts") or [])[:disp_limit]
+        record_urls = extract_urls_from_record(quiz_record)
+        parts.append("*참고 기사 자료 및 원본 링크*")
+        if excerpts:
+            for idx, ex in enumerate(excerpts):
+                u = str(ex.get("url") or "").strip() or (
+                    record_urls[idx] if idx < len(record_urls) else ""
+                )
+                url_str = f"\n  └ 원본 링크: {u}" if u else ""
+                parts.append(
+                    f"• *{ex.get('source') or '기사'}*: {ex.get('summary') or ''}{url_str}"
+                )
+        elif record_urls:
+            for u in record_urls[:disp_limit]:
+                parts.append(f"• 원본 링크: {u}")
+        else:
+            parts.append("• 저장된 기사 발췌 및 원본 링크가 없습니다.")
+
+    if want_rubric:
+        rubric = quiz_record.get("rubric") or []
+        parts.append("*채점 기준*")
+        if rubric:
+            for r in rubric:
+                parts.append(f"• {r}")
+        else:
+            parts.append("• 등록된 채점 기준이 없습니다.")
+
+    return "\n".join(parts)
+
+
+def _build_quiz_evidence_json(quiz_record: Dict[str, Any]) -> Dict[str, Any]:
+    """문제 JSON 레코드에서 반박/재해석 판단에 필요한 근거만 구조화합니다."""
+    q_list = quiz_record.get("questions") or []
+    first_q = q_list[0] if q_list and isinstance(q_list[0], dict) else {}
+    return {
+        "quiz_id": quiz_record.get("quiz_id"),
+        "topic": quiz_record.get("topic"),
+        "question_type": quiz_record.get("question_type"),
+        "is_essay": bool(quiz_record.get("is_essay")),
+        "title": quiz_record.get("title"),
+        "flow_outline": quiz_record.get("flow_outline") or "",
+        "passage": quiz_record.get("passage") or "",
+        "question": {
+            "number": first_q.get("number", 1),
+            "stem": first_q.get("stem") or "",
+            "box_example": first_q.get("box_example"),
+            "choices": first_q.get("choices") or [],
+            "answer_indices": first_q.get("answer_indices") or [],
+            "answer": first_q.get("answer") or "",
+            "explanation": first_q.get("explanation") or "",
+        },
+        "rubric": quiz_record.get("rubric") or [],
+        "source_excerpts": quiz_record.get("source_excerpts") or [],
+        "source_urls": extract_urls_from_record(quiz_record),
+    }
+
+
+def _record_rebuttal_trace_in_quiz(
+    quiz_record: Dict[str, Any],
+    user_id: str,
+    user_message: str,
+    reply_text: str,
+    ls_project: str,
+    run_id: str,
+) -> None:
+    """문제 JSON 레코드에도 반박 검토 및 LangSmith 추적 정보를 남깁니다."""
+    logs = list(quiz_record.get("rebuttal_logs") or [])
+    logs.append({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "user_id": user_id,
+        "user_message": user_message[:1000],
+        "assistant_reply": reply_text[:1500],
+        "langsmith_project": ls_project,
+        "langsmith_run_id": run_id,
+    })
+    quiz_record["rebuttal_logs"] = logs[-20:]
+    ls_meta = dict(quiz_record.get("langsmith") or {})
+    ls_meta["project_name"] = ls_project
+    ls_meta["last_rebuttal_run_id"] = run_id
+    ls_meta["rebuttal_count"] = len(quiz_record["rebuttal_logs"])
+    quiz_record["langsmith"] = ls_meta
+
+
+def _append_langsmith_event_to_record(
+    quiz_record: Dict[str, Any],
+    event_type: str,
+    user_id: str,
+    user_input: str,
+    assistant_output: str,
+    run_id: str,
+) -> None:
+    """각 records 항목의 langsmith 블록에 채점/피드백/반박 실행 이력을 영구 기록합니다."""
+    ls_info = dict(quiz_record.get("langsmith") or {})
+    project_name = (
+        str(ls_info.get("project_name") or "").strip()
+        or f"quiz-{quiz_record.get('topic') or 'general'}-{str(quiz_record.get('quiz_id') or '')[-4:]}"
+    )
+    ls_info["project_name"] = project_name
+
+    log_key = "rebuttal_logs" if event_type == "rebuttal" else "feedback_logs"
+    logs = list(ls_info.get(log_key) or [])
+    logs.append({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "event_type": event_type,
+        "user_id": user_id,
+        "user_input": user_input[:1000],
+        "assistant_output": assistant_output[:1500],
+        "langsmith_project": project_name,
+        "langsmith_run_id": run_id,
+    })
+    ls_info[log_key] = logs[-20:]
+    ls_info["last_run_id"] = run_id
+    quiz_record["langsmith"] = ls_info
+
+    if quiz_record.get("topic"):
+        try:
+            saved_file = quiz_dbms.save_quiz(topic=quiz_record["topic"], quiz_record=quiz_record)
+            attach_top_level_source_urls(
+                saved_file,
+                list(quiz_record.get("source_urls") or []),
+                quiz_record,
+            )
+        except Exception:
+            pass
+
+
+def _is_rebuttal_or_followup(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return False
+    if re.fullmatch(r"[①-⑩]|(?:[1-9]|10)\s*번?", t):
+        return False
+    is_reb, _, _ = is_rebuttal_semantic(t, threshold=0.42)
+    return is_reb
+
+
+def _answer_quiz_rebuttal_with_context(
+    quiz_record: Dict[str, Any],
+    user_message: str,
+    user_id: str,
+) -> str:
+    topic = str(quiz_record.get("topic") or "general")
+    quiz_id = str(quiz_record.get("quiz_id") or "")
+    ls_project = (
+        str((quiz_record.get("langsmith") or {}).get("project_name") or "").strip()
+        or f"quiz-rebuttal-{topic}"
+    )
+    run_id = str(uuid.uuid4())
+
+    os.environ["LANGCHAIN_TRACING_V2"] = "true"
+    os.environ["LANGCHAIN_PROJECT"] = ls_project
+
+    evidence_json = _build_quiz_evidence_json(quiz_record)
+    prompt = (
+        "당신은 한국어 퀴즈 출제자이자 비문학 논증 검토관입니다. 반드시"
+        " 한국어로만 작성하세요.\n"
+        "제공된 문제 JSON(지문, 문항, 선택지, 정답, 해설, 채점 기준, 기사 요약)만을"
+        " 근거로 사용자의 반박이나 재질문을 논리적으로 분석하고 반박/재해석"
+        " 응답을 작성하세요.\n\n"
+        "판단 및 작성 규칙:\n"
+        "1. [근거 대조] 사용자 주장이 지문/기사 요약/해설/채점 기준에 부합하는지,"
+        " 아니면 지문에 없는 전제·확대해석·논점 일탈인지 먼저 구분하세요.\n"
+        "2. [논리적 반박 또는 인정] 기존 정답·해설이 지문 근거상 타당하다면"
+        " 반박의 허점을 짚어 논리적으로 방어하세요. 반대로 문항·해설·선지에"
+        " 실제 모순이나 해석 여지가 있다면 억지로 우기지 말고 인정한 뒤"
+        " 수정·보완 해석을 제시하세요.\n"
+        "3. [형식] 감정적 표현 없이 핵심 판정 → 지문/JSON 근거 → 반박/재해석"
+        " 결론 순으로 명료하게 작성하세요.\n\n"
+        f"[문제 근거 JSON]\n{json.dumps(evidence_json, ensure_ascii=False)[:3800]}\n\n"
+        f"[사용자(<@{user_id}>) 반박/질문]\n{user_message}"
+    )
+
+    invoke_kwargs: Dict[str, Any] = {
+        "messages": [HumanMessage(content=prompt)],
+        "temperature": 0.2,
+        "max_tokens": 3200,
+        "prefer_local": False,
+    }
+    try:
+        reply = invoke_llm_with_fallback(
+            **invoke_kwargs,
+            config={
+                "run_name": "quiz_rebuttal_review",
+                "run_id": run_id,
+                "tags": ["quiz_rebuttal", f"topic:{topic}", f"quiz:{quiz_id}"],
+                "metadata": {
+                    "quiz_id": quiz_id,
+                    "topic": topic,
+                    "user_id": user_id,
+                    "langsmith_project": ls_project,
+                    "rebuttal_text": user_message[:500],
+                },
+            },
+        )
+    except TypeError:
+        reply = invoke_llm_with_fallback(**invoke_kwargs)
+
+    final_reply = (
+        reply
+        or "제공된 지문과 문제 근거를 대조해 보았으나 추가 반박/해석 결과를"
+        " 생성하지 못했습니다."
+    ).strip()
+
+    _record_rebuttal_trace_in_quiz(
+        quiz_record=quiz_record,
+        user_id=user_id,
+        user_message=user_message,
+        reply_text=final_reply,
+        ls_project=ls_project,
+        run_id=run_id,
+    )
+    _append_langsmith_event_to_record(
+        quiz_record=quiz_record,
+        event_type="rebuttal",
+        user_id=user_id,
+        user_input=user_message,
+        assistant_output=final_reply,
+        run_id=run_id,
+    )
+
+    return f"{final_reply}\n\n_🔎 LangSmith 추적: `{ls_project}` (`{run_id[:8]}`)_"
+
+
+def try_handle_quiz_thread_reply(
+    thread_ts: str, answer_text: str, user_id: str, say: Any
+) -> bool:
+    if not thread_ts or not answer_text:
+        return False
+    matched_quiz = quiz_dbms.get_by_thread(str(thread_ts))
+    if not matched_quiz:
+        return False
+
+    extras_msg = _format_requested_quiz_extras(matched_quiz, answer_text)
+    if extras_msg:
+        say(text=extras_msg, thread_ts=thread_ts)
+        return True
+
+    dedup_key = (
+        f"thread:{str(thread_ts)}:{user_id or 'unknown'}:{answer_text.strip()}"
+    )
+    if is_duplicate_submission(dedup_key):
+        return True
+
+    if _is_rebuttal_or_followup(answer_text):
+        rebuttal_msg = _answer_quiz_rebuttal_with_context(
+            quiz_record=matched_quiz,
+            user_message=answer_text,
+            user_id=user_id or "unknown",
+        )
+        say(text=rebuttal_msg, thread_ts=thread_ts)
+        return True
+
+    run_id = str(uuid.uuid4())
+    verdict_msg = _grade_thread_submission(
+        quiz_record=matched_quiz,
+        user_answer=answer_text,
+        user_id=user_id or "unknown",
+    )
+    _append_langsmith_event_to_record(
+        quiz_record=matched_quiz,
+        event_type="feedback",
+        user_id=user_id or "unknown",
+        user_input=answer_text,
+        assistant_output=verdict_msg,
+        run_id=run_id,
+    )
+    say(text=verdict_msg, thread_ts=thread_ts)
+    return True
+
+
+def handle_quiz_ui_submit(body: Dict[str, Any], client: Any) -> None:
+    user_id = (body.get("user") or {}).get("id") or "unknown"
+    channel_id = (body.get("channel") or {}).get("id")
+    message = body.get("message") or {}
+    thread_ts = message.get("thread_ts") or message.get("ts")
+
+    actions = body.get("actions") or []
+    quiz_id = actions[0].get("value") if actions else None
+
+    state_values = (body.get("state") or {}).get("values") or {}
+    block_key = f"quiz_select_block_{quiz_id}" if quiz_id else ""
+    action_obj = state_values.get(block_key, {}).get("quiz_choice_select") or {}
+
+    selected_values: List[str] = []
+    if isinstance(action_obj.get("selected_options"), list):
+        for opt in action_obj["selected_options"]:
+            if isinstance(opt, dict) and opt.get("value"):
+                selected_values.append(str(opt["value"]))
+    elif isinstance(action_obj.get("selected_option"), dict) and action_obj[
+        "selected_option"
+    ].get("value"):
+        selected_values.append(str(action_obj["selected_option"]["value"]))
+
+    matched_quiz = None
+    if quiz_id:
+        found = quiz_dbms.select_quizzes(quiz_id=quiz_id)
+        matched_quiz = found[0] if found else None
+    if not matched_quiz and thread_ts:
+        matched_quiz = quiz_dbms.get_by_thread(str(thread_ts))
+
+    if not matched_quiz or not channel_id or not thread_ts:
+        return
+
+    if not selected_values:
+        client.chat_postMessage(
+            channel=channel_id,
+            thread_ts=str(thread_ts),
+            text=(
+                f"<@{user_id}> 먼저 위 선택지를 고른 뒤 *답안 제출하기*를 눌러주세요."
+            ),
+        )
+        return
+
+    dedup_key = (
+        f"ui:{quiz_id or ''}:{str(thread_ts)}:{user_id}:{'|'.join(selected_values)}"
+    )
+    if is_duplicate_submission(dedup_key):
+        return
+
+    selected_indices: List[int] = []
+    for val in selected_values:
+        head = val.split("|", 1)[0]
+        if head.isdigit():
+            selected_indices.append(int(head))
+
+    run_id = str(uuid.uuid4())
+    reply_text = grade_multiple_choice_deterministic(
+        quiz_record=matched_quiz,
+        selected_indices=selected_indices,
+        raw_user_text=", ".join(selected_values),
+        user_id=user_id,
+    )
+    _append_langsmith_event_to_record(
+        quiz_record=matched_quiz,
+        event_type="feedback",
+        user_id=user_id,
+        user_input=", ".join(selected_values),
+        assistant_output=reply_text,
+        run_id=run_id,
+    )
+    client.chat_postMessage(
+        channel=channel_id,
+        thread_ts=str(thread_ts),
+        text=reply_text,
+    )
+
+
+def handle_quiz_essay_modal_open(body: Dict[str, Any], client: Any) -> None:
+    trigger_id = body.get("trigger_id")
+    actions = body.get("actions") or []
+    quiz_id = (actions[0].get("value") if actions else "") or ""
+
+    channel_id = (body.get("channel") or {}).get("id") or ""
+    message = body.get("message") or {}
+    thread_ts = message.get("thread_ts") or message.get("ts") or ""
+
+    matched_quiz = quiz_dbms.get_by_quiz_id(quiz_id) if quiz_id else None
+    if not matched_quiz and thread_ts:
+        matched_quiz = quiz_dbms.get_by_thread(str(thread_ts))
+
+    q_stem = (
+        ((matched_quiz or {}).get("questions") or [{}])[0]
+    ).get("stem") or "서술형 답안을 작성해 주세요."
+    slack_meta = (matched_quiz or {}).get("slack") or {}
+    target_channel = channel_id or slack_meta.get("channel_id") or ""
+    target_thread = thread_ts or slack_meta.get("thread_ts") or ""
+
+    if not trigger_id:
+        return
+
+    client.views_open(
+        trigger_id=trigger_id,
+        view={
+            "type": "modal",
+            "callback_id": "quiz_essay_modal_submit",
+            "private_metadata": json.dumps(
+                {
+                    "quiz_id": quiz_id,
+                    "channel_id": target_channel,
+                    "thread_ts": str(target_thread),
+                },
+                ensure_ascii=False,
+            ),
+            "title": {"type": "plain_text", "text": "서술형 답안 제출", "emoji": True},
+            "submit": {"type": "plain_text", "text": "제출하기", "emoji": True},
+            "close": {"type": "plain_text", "text": "취소", "emoji": True},
+            "blocks": [
+                {
+                    "type": "section",
+                    "text": {"type": "mrkdwn", "text": f"*문항:*\n{q_stem[:2800]}"},
+                },
+                {
+                    "type": "input",
+                    "block_id": "essay_answer_block",
+                    "label": {
+                        "type": "plain_text",
+                        "text": "답안 작성",
+                        "emoji": True,
+                    },
+                    "element": {
+                        "type": "plain_text_input",
+                        "action_id": "essay_answer_input",
+                        "multiline": True,
+                        "placeholder": {
+                            "type": "plain_text",
+                            "text": "핵심 쟁점과 근거를 바탕으로 답안을 입력하세요.",
+                        },
+                    },
+                },
+            ],
+        },
+    )
+
+
+def handle_quiz_essay_modal_submit(body: Dict[str, Any], client: Any) -> None:
+    user_id = (body.get("user") or {}).get("id") or "unknown"
+    view = body.get("view") or {}
+    meta_raw = view.get("private_metadata") or "{}"
+    try:
+        meta = json.loads(meta_raw)
+    except Exception:
+        meta = {}
+
+    quiz_id = meta.get("quiz_id") or ""
+    channel_id = meta.get("channel_id") or ""
+    thread_ts = meta.get("thread_ts") or ""
+
+    vals = view.get("state", {}).get("values", {})
+    answer_text = (
+        (
+            ((vals.get("essay_answer_block") or {}).get("essay_answer_input") or {})
+            .get("value")
+        )
+        or ""
+    ).strip()
+
+    matched_quiz = quiz_dbms.get_by_quiz_id(quiz_id) if quiz_id else None
+    if not matched_quiz and thread_ts:
+        matched_quiz = quiz_dbms.get_by_thread(str(thread_ts))
+
+    if not matched_quiz or not channel_id or not answer_text:
+        return
+
+    dedup_key = f"modal:{quiz_id}:{thread_ts}:{user_id}:{answer_text}"
+    if is_duplicate_submission(dedup_key):
+        return
+
+    run_id = str(uuid.uuid4())
+    verdict_msg = _grade_thread_submission(
+        quiz_record=matched_quiz,
+        user_answer=answer_text,
+        user_id=user_id,
+    )
+    _append_langsmith_event_to_record(
+        quiz_record=matched_quiz,
+        event_type="feedback",
+        user_id=user_id,
+        user_input=answer_text,
+        assistant_output=verdict_msg,
+        run_id=run_id,
+    )
+    post_kwargs: Dict[str, Any] = {"channel": channel_id, "text": verdict_msg}
+    if thread_ts:
+        post_kwargs["thread_ts"] = str(thread_ts)
+    client.chat_postMessage(**post_kwargs)
