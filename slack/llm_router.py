@@ -17,12 +17,19 @@ from langchain_ollama import ChatOllama
 import requests
 
 from NEWS.router.tool_rag_router import MCP_TOOL_REGISTRY
+from QUIZ.router.quiz_tool_router import QUIZ_TOOL_REGISTRY, route_quiz_tool
 from slack.news_mcp.slack_news_mcp_tools import SLACK_NEWS_MCP_REGISTRY
 
 ALL_TOOLS_REGISTRY: List[Dict[str, Any]] = [
     *MCP_TOOL_REGISTRY,
     *SLACK_NEWS_MCP_REGISTRY,
+    *QUIZ_TOOL_REGISTRY,
 ]
+QUIZ_TOOL_NAMES = {
+    str(item.get("tool") or "").strip()
+    for item in QUIZ_TOOL_REGISTRY
+    if str(item.get("tool") or "").strip()
+}
 VALID_TOOLS = {item["tool"] for item in ALL_TOOLS_REGISTRY} | {"none"}
 
 _LAST_USED_MODEL: Optional[str] = None
@@ -33,6 +40,11 @@ _TOOL_EMBED_CACHE: Dict[str, Any] = {
     "backend": None,
     "vectors": [],  # List[Tuple[Dict[str, Any], List[float]]]
 }
+
+_QUIZ_INTENT_RE = re.compile(
+    r"(퀴즈|문제|출제|객관식|주관식|서술형|단답형|채점|수능|모의고사|정답|오답|해설|퀴즈\s*db|quiz)",
+    re.IGNORECASE,
+)
 
 
 def get_last_used_model() -> Optional[str]:
@@ -108,10 +120,6 @@ def is_ollama_enabled() -> bool:
 
 
 def _detect_gpu_vram_gb() -> Tuple[bool, float]:
-    """
-    시스템의 전용 GPU 유무와 최대 VRAM(GB)을 감지합니다.
-    (nvidia-smi 우선 조회, 없으면 PyTorch CUDA 확인)
-    """
     env_vram = (os.getenv("GPU_VRAM_GB") or "").strip()
     if env_vram:
         try:
@@ -156,7 +164,6 @@ def _detect_gpu_vram_gb() -> Tuple[bool, float]:
 
 
 def _estimate_model_param_b(model_name: str) -> Optional[float]:
-    """모델명에서 파라미터 규모(B 단위)를 대략 추출합니다."""
     m = re.search(r"(\d+(?:\.\d+)?)\s*[bB](?:\b|[:_-])", model_name or "")
     if not m:
         return None
@@ -184,18 +191,17 @@ def _resolve_prefer_local(
         return False
 
     param_b = _estimate_model_param_b(ollama_model)
-    # 대략 1B 모델당 KV캐시/오버헤드 포함 ~1.3GB 여유를 두고 판별
     if param_b is not None:
         needed_gb = param_b * 1.3 + 1.5
         return vram_gb >= needed_gb
 
-    # 파라미터 크기를 알 수 없는 일반 모델은 VRAM 8GB 이상일 때 로컬 우선
     return vram_gb >= 8.0
 
 
 def _default_prefer_local() -> bool:
     ollama_model = (os.getenv("OLLAMA_MODEL") or "gemma3:4b").strip()
     return _resolve_prefer_local(ollama_model, explicit_prefer_local=None)
+
 
 def _is_excluded_model(model_name: str) -> bool:
     low = (model_name or "").strip().lower()
@@ -537,7 +543,48 @@ def retrieve_top_tools_by_embedding(
             scored.append((spec, sim))
 
     scored.sort(key=lambda pair: pair[1], reverse=True)
-    return backend, scored[: max(1, top_k)]
+    limit = max(1, top_k)
+    selected = scored[:limit]
+
+    # 퀴즈 관련 요청일 때 퀴즈 도구 후보가 top_k에서 밀리지 않도록 일부 슬롯 보장
+    if _QUIZ_INTENT_RE.search(query):
+        selected_names = {str(s.get("tool") or "") for s, _ in selected}
+        quiz_candidates = [
+            (s, sim)
+            for s, sim in scored[limit:]
+            if str(s.get("tool") or "") in QUIZ_TOOL_NAMES
+        ]
+        if not quiz_candidates:
+            quiz_candidates = [
+                (s, _cosine_sim(q_vec, vec))
+                for s, vec in indexed
+                if str(s.get("tool") or "") in QUIZ_TOOL_NAMES
+                and str(s.get("tool") or "") not in selected_names
+            ]
+            quiz_candidates.sort(key=lambda pair: pair[1], reverse=True)
+
+        inject_count = min(2, max(0, limit - 1), len(quiz_candidates))
+        if inject_count > 0:
+            keep_count = max(1, limit - inject_count)
+            merged: List[Tuple[Dict[str, Any], float]] = list(selected[:keep_count])
+            seen = {str(s.get("tool") or "") for s, _ in merged}
+            for q_spec, q_sim in quiz_candidates:
+                q_name = str(q_spec.get("tool") or "")
+                if q_name and q_name not in seen:
+                    merged.append((q_spec, q_sim))
+                    seen.add(q_name)
+                if len(merged) >= limit:
+                    break
+            for s, sim in scored:
+                s_name = str(s.get("tool") or "")
+                if s_name and s_name not in seen:
+                    merged.append((s, sim))
+                    seen.add(s_name)
+                if len(merged) >= limit:
+                    break
+            selected = merged[:limit]
+
+    return backend, selected
 
 
 # ---------------------------------------------------------------------------
@@ -567,12 +614,6 @@ def invoke_llm_with_meta(
     safe_max_tokens = min(
         max_tokens if max_tokens and max_tokens > 0 else 600, 800
     )
-
-    ollama_enabled = is_ollama_enabled()
-    ollama_model = (os.getenv("OLLAMA_MODEL") or "gemma3:4b").strip()
-    ollama_base_url = (
-        os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434"
-    ).strip()
 
     def _run_groq() -> Tuple[Optional[str], Optional[str]]:
         if not groq_api_key:
@@ -798,25 +839,103 @@ def _build_candidate_input_specs(
         })
     return specs
 
+def _format_candidate_scores(
+    scored_tools: List[Tuple[Dict[str, Any], float]],
+) -> List[str]:
+    return [
+        f"{spec.get('tool')}({sim:.3f}{'*' if str(spec.get('tool') or '') in QUIZ_TOOL_NAMES else ''})"
+        for spec, sim in scored_tools
+    ]
 
-def choose_mcp_tool(user_text: str, top_k: int = 4) -> Dict[str, Any]:
+
+def _merge_quiz_route_result(
+    user_text: str,
+    base_choice: Dict[str, Any],
+    context: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], str]:
+    """퀴즈 의도가 있거나 base_choice가 none일 때 route_quiz_tool과 통합 판정합니다."""
+    base_tool = str((base_choice or {}).get("tool") or "none").strip()
+    has_quiz_intent = bool(_QUIZ_INTENT_RE.search(user_text or ""))
+
+    if not has_quiz_intent and base_tool not in ("none", "") and base_tool not in QUIZ_TOOL_NAMES:
+        return base_choice, "all_tools_llm"
+
+    if not has_quiz_intent and base_tool == "none":
+        return {"tool": "none"}, "none_no_quiz_intent"
+
+    quiz_routed = route_quiz_tool(
+        user_text=user_text,
+        context=context or {},
+    ) or {"tool": "none"}
+    quiz_tool = str(quiz_routed.get("tool") or "none").strip()
+
+    if quiz_tool and quiz_tool != "none":
+        merged_quiz = dict(quiz_routed)
+        # 기존 전체 도구 라우터에서 뽑은 부가 인자 중 누락된 값이 있으면 보완
+        for k, v in (base_choice or {}).items():
+            if k != "tool" and v is not None and merged_quiz.get(k) is None:
+                merged_quiz[k] = v
+        if base_tool in ("none", ""):
+            return merged_quiz, "quiz_router_fallback"
+        if base_tool in QUIZ_TOOL_NAMES:
+            return merged_quiz, "quiz_router_refined"
+        return merged_quiz, "quiz_router_override"
+
+    if base_tool and base_tool != "none":
+        return base_choice, "all_tools_llm_kept"
+
+    return {"tool": "none"}, "none"
+
+
+def _finalize_tool_choice(
+    user_text: str,
+    stage: str,
+    chosen: Dict[str, Any],
+    embed_backend: str = "",
+    candidates: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    final_dict = chosen if isinstance(chosen, dict) and chosen.get("tool") else {"tool": "none"}
+    cand_str = f" candidates={candidates}" if candidates is not None else ""
+    print(
+        f"[FINAL_TOOL] text={user_text!r} embed={embed_backend or 'n/a'}{cand_str} "
+        f"stage={stage} -> tool={final_dict.get('tool')} args={final_dict}",
+        file=sys.stderr,
+    )
+    return final_dict
+
+
+def choose_mcp_tool(
+    user_text: str,
+    top_k: int = 4,
+    context: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """전체 도구(뉴스/저장소/Slack뉴스/QUIZ)와 none을 비교해 최종 도구를 선택합니다."""
     embed_backend, top_scored = retrieve_top_tools_by_embedding(
         user_text=user_text,
         top_k=top_k,
         min_sim=0.12,
     )
+    candidate_names = _format_candidate_scores(top_scored)
 
     if not top_scored:
         print(
-            f"[DEBUG] text={user_text!r} embed={embed_backend} -> no matching tools",
+            f"[DEBUG] text={user_text!r} embed={embed_backend} candidates=[] -> no embedding candidates",
             file=sys.stderr,
         )
-        return {"tool": "none"}
+        merged, stage = _merge_quiz_route_result(
+            user_text=user_text,
+            base_choice={"tool": "none"},
+            context=context,
+        )
+        return _finalize_tool_choice(
+            user_text=user_text,
+            stage=f"no_embed:{stage}",
+            chosen=merged,
+            embed_backend=embed_backend,
+            candidates=[],
+        )
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    candidate_names = [
-        f"{spec.get('tool')}({sim:.3f})" for spec, sim in top_scored
-    ]
     candidate_inputs = _build_candidate_input_specs(top_scored)
 
     system_prompt = (
@@ -845,7 +964,6 @@ def choose_mcp_tool(user_text: str, top_k: int = 4) -> Dict[str, Any]:
                 ' 일절 쓰지 말고 {"tool": "...", ...} 형식의 JSON만 출력하세요.'
             )
         )
-        # choose_mcp_tool() 내부 invoke_llm_with_fallback 호출 시
         raw = invoke_llm_with_fallback(
             messages=[
                 SystemMessage(content=active_prompt),
@@ -862,10 +980,31 @@ def choose_mcp_tool(user_text: str, top_k: int = 4) -> Dict[str, Any]:
             file=sys.stderr,
         )
         if parsed and parsed.get("tool") in VALID_TOOLS:
-            return parsed
+            merged, stage = _merge_quiz_route_result(
+                user_text=user_text,
+                base_choice=parsed,
+                context=context,
+            )
+            return _finalize_tool_choice(
+                user_text=user_text,
+                stage=f"attempt_{attempt+1}:{stage}",
+                chosen=merged,
+                embed_backend=embed_backend,
+                candidates=candidate_names,
+            )
 
-    return {"tool": "none"}
-
+    merged, stage = _merge_quiz_route_result(
+        user_text=user_text,
+        base_choice={"tool": "none"},
+        context=context,
+    )
+    return _finalize_tool_choice(
+        user_text=user_text,
+        stage=f"parse_fallback:{stage}",
+        chosen=merged,
+        embed_backend=embed_backend,
+        candidates=candidate_names,
+    )
 
 def resolve_backend_value_with_llm(
     raw_val: Any,

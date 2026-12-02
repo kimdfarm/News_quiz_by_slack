@@ -22,6 +22,7 @@ from NEWS.core.storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_ba
 from NEWS.crawler.plan_sources_from_request import get_rss_crawling_guide, parse_help_topic
 from NEWS.crawler.schedule import ensure_schedule_plan
 from NEWS.crawler.sqlite_store import init_sqlite_db
+from QUIZ.router.quiz_tool_router import route_quiz_tool
 from slack.llm_router import (
     choose_mcp_tool,
     resolve_backend_value_with_llm,
@@ -76,16 +77,41 @@ from slack.news_mcp.sqlite_export_confirm_ui import (
     handle_sqlite_export_action,
     handle_sqlite_export_filename_modal_submit,
 )
-from slack.quiz_handler import (
-    handle_quiz_db_manage,
-    handle_quiz_essay_modal_open,
-    handle_quiz_essay_modal_submit,
-    handle_quiz_generate,
-    handle_quiz_ui_submit,
-    try_handle_quiz_thread_reply,
-)
 from slack.news_mcp.storage_file_ops import process_slack_files
+from slack.quiz_mcp.slack_quiz_mcp_server import (
+    dispatch_quiz_request_for_slack_tool,
+    generate_quiz_for_slack_tool,
+    handle_quiz_choice_submit_for_slack,
+    handle_quiz_essay_open_for_slack,
+    handle_quiz_essay_submit_for_slack,
+    handle_quiz_thread_for_slack,
+    manage_quiz_project_for_slack_tool,
+    reset_slack_quiz_context,
+    set_slack_quiz_context,
+)
+from slack.quiz_mcp.quiz_news_fetcher import (
+    get_recent_news_for_quiz,
+    patch_quiz_engine_fetcher,
+)
 
+patch_quiz_engine_fetcher()
+QUIZ_ALL_TOOLS = {
+    "get_recent_news_for_quiz",
+    "create_quiz_with_template",
+    "manage_quiz_project_db",
+    "list_project_quiz_jsons",
+    "delete_project_quiz_items",
+    "extract_project_quiz_fields",
+    "generate_quiz_from_sources_tool",
+    "regenerate_quiz_tool",
+    "index_external_documents_tool",
+    "sync_quiz_rag_index_tool",
+    "list_quiz_topics_tool",
+    "query_quizzes_tool",
+    "import_quiz_records_tool",
+    "delete_quiz_tool",
+    "export_quiz_bundle_tool",
+}
 load_dotenv()
 
 
@@ -104,7 +130,8 @@ def _resolve_server_path() -> str:
 _spec = importlib.util.spec_from_file_location("news_mcp_server", _resolve_server_path())
 mcp_tools: Any = importlib.util.module_from_spec(_spec)
 assert _spec and _spec.loader
-_spec.loader.exec_module(mcp_tools)
+if not hasattr(mcp_tools, "get_recent_news_for_quiz"):
+    setattr(mcp_tools, "get_recent_news_for_quiz", get_recent_news_for_quiz)
 
 app = App(token=os.environ.get("SLACK_BOT_TOKEN"))
 
@@ -516,7 +543,7 @@ def handle_mention(event, say, client):
     user_text = _clean_mention_text(event.get("text", ""))
     thread_ts = event.get("thread_ts")
     if thread_ts and user_text:
-        if try_handle_quiz_thread_reply(
+        if handle_quiz_thread_for_slack(
             thread_ts=str(thread_ts),
             answer_text=user_text,
             user_id=event.get("user") or "unknown",
@@ -547,24 +574,40 @@ def handle_mention(event, say, client):
         say(text="명령을 입력해 주세요. (`--help`로 확인)")
         return
 
+    channel_id = event.get("channel") or ""
     chosen = choose_mcp_tool(user_text)
     tool = chosen.get("tool", "none")
 
-    channel_id = event.get("channel") or ""
-    args = unwrap_tool_args(chosen if isinstance(chosen, dict) else {})
-
     if tool == "none":
-        if re.search(r"(?:rss|언론|기사|뉴스|수집|크롤링|스케줄|주기)", user_text.lower()):
-            _open_fallback_picker_ui(
-                channel_id=channel_id,
-                client=client,
-                initial_run_mode="schedule" if ("스케줄" in user_text or "주기" in user_text) else "once",
-                reason_text="ℹ️ 요청 구성을 정확히 맞추기 위해 RSS 선택/스케줄 UI를 열었습니다.",
-            )
-            return
-        say(text="그런 기능은 없어요.")
-        return
+        say(
+        text=(
+            f"'{user_text}' 요청은 실행할 도구를 확정하지 못했어요 🤔\n"
+            "아래 중 원하는 작업이 있다면 예시처럼 다시 말씀해 주세요!\n"
+            "• *뉴스 수집 / 스케줄*: `과학 뉴스 5개 모아줘` / `1시간마다 IT 뉴스 수집해줘`\n"
+            "• *저장소 조회 / 통계*: `저장된 뉴스 조회해줘` / `현재 저장소 통계 알려줘`\n"
+            "• *뉴스 퀴즈 생성 / 관리*: `반도체 뉴스로 서술형 문제 만들어줘` / `퀴즈 목록 보여줘`\n"
+            "• 자세한 명령어 가이드가 필요하면 `--help`를 입력해 주세요."
+        )
+    )   
 
+    if tool in QUIZ_ALL_TOOLS:
+        token = set_slack_quiz_context(
+            channel_id=channel_id,
+            client=client,
+            say=say,
+            thread_ts=event.get("thread_ts"),
+            event=event,
+            user_text=user_text,
+            mcp_tools=mcp_tools,
+        )
+        try:
+            dispatch_quiz_request_for_slack_tool(
+                user_text=user_text,
+                chosen=chosen,
+            )
+        finally:
+            reset_slack_quiz_context(token)
+        return
     if tool in _SCHEDULE_START_TOOLS:
         if not _has_valid_schedule_config(args, user_text):
             _open_fallback_picker_ui(
@@ -712,32 +755,6 @@ def handle_mention(event, say, client):
         )
         return
 
-    if tool in ("get_recent_news_for_quiz", "create_quiz_with_template"):
-        handle_quiz_generate(
-            event=event,
-            user_text=user_text,
-            chosen=chosen,
-            say=say,
-            mcp_tools=mcp_tools,
-        )
-        return
-
-    if tool in (
-        "manage_quiz_project_db",
-        "list_project_quiz_jsons",
-        "delete_project_quiz_items",
-        "extract_project_quiz_fields",
-    ):
-        handle_quiz_db_manage(
-            event=event,
-            user_text=user_text,
-            chosen=chosen,
-            say=say,
-            client=client,
-            mcp_tools=mcp_tools,
-        )
-        return
-
     if tool == "query_stored_news":
         say(text="🔍 저장된 뉴스 데이터를 불러오는 중이에요...")
         active_backend = (get_active_storage_backend() or "sqlite").strip().lower()
@@ -773,6 +790,63 @@ def handle_mention(event, say, client):
             reset_slack_runtime_context(token)
         return
 
+    if tool in ("get_recent_news_for_quiz", "create_quiz_with_template"):
+        token = set_slack_quiz_context(
+            channel_id=channel_id,
+            client=client,
+            say=say,
+            thread_ts=event.get("thread_ts"),
+            event=event,
+            user_text=user_text,
+            mcp_tools=mcp_tools,
+        )
+        try:
+            generate_quiz_for_slack_tool(
+                user_text=user_text,
+                keyword=args.get("keyword"),
+                category=args.get("category"),
+                question_type=args.get("question_type"),
+                limit=args.get("limit") or 4,
+                llm_rule=args.get("llm_rule"),
+                custom_rubric=args.get("custom_rubric"),
+            )
+        finally:
+            reset_slack_quiz_context(token)
+        return
+
+    if tool in (
+        "manage_quiz_project_db",
+        "list_project_quiz_jsons",
+        "delete_project_quiz_items",
+        "extract_project_quiz_fields",
+    ):
+        token = set_slack_quiz_context(
+            channel_id=channel_id,
+            client=client,
+            say=say,
+            thread_ts=event.get("thread_ts"),
+            event=event,
+            user_text=user_text,
+            mcp_tools=mcp_tools,
+        )
+        try:
+            manage_quiz_project_for_slack_tool(
+                user_text=user_text,
+                action=args.get("action"),
+                topic=args.get("topic"),
+                quiz_id=args.get("quiz_id"),
+                keyword=args.get("keyword"),
+                limit=args.get("limit"),
+                template_style=args.get("template_style"),
+                json_payload=args.get("json_payload"),
+                file_path=args.get("file_path"),
+                overwrite=bool(args.get("overwrite")),
+                delete_all=bool(args.get("delete_all")),
+            )
+        finally:
+            reset_slack_quiz_context(token)
+        return
+
 
 @app.view(FILENAME_MODAL_CALLBACK_ID)
 def handle_sqlite_export_filename_view(ack, body, client):
@@ -791,13 +865,13 @@ def handle_quiz_radio_select(ack):
 @app.action("quiz_choice_submit")
 def handle_quiz_submit_button(ack, body, client):
     ack()
-    handle_quiz_ui_submit(body=body, client=client)
+    handle_quiz_choice_submit_for_slack(body=body, client=client)
 
 
 @app.action("quiz_essay_modal_open")
 def handle_essay_modal_open_action(ack, body, client):
     ack()
-    handle_quiz_essay_modal_open(body=body, client=client)
+    handle_quiz_essay_open_for_slack(body=body, client=client)
 
 
 @app.action("rss_picker_limit_edit")
@@ -833,7 +907,7 @@ def handle_rss_picker_schedule_modal_view(ack, body, client):
 @app.view("quiz_essay_modal_submit")
 def handle_essay_modal_submit_view(ack, body, client):
     ack()
-    handle_quiz_essay_modal_submit(body=body, client=client)
+    handle_quiz_essay_submit_for_slack(body=body, client=client)
 
 
 @app.event("message")
@@ -857,7 +931,7 @@ def handle_message_events(event, say, client):
     thread_ts = event.get("thread_ts")
     cleaned_text = _clean_mention_text(event.get("text") or "")
     if thread_ts and cleaned_text:
-        if try_handle_quiz_thread_reply(
+        if handle_quiz_thread_for_slack(
             thread_ts=str(thread_ts),
             answer_text=cleaned_text,
             user_id=event.get("user") or "unknown",
