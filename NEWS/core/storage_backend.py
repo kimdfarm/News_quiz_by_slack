@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from psycopg2.extras import Json
 
-from database import clean_old_news, get_db_connection
+from database import get_db_connection
 from NEWS.core.storage_state import (
     get_active_storage_backend,
     normalize_storage_backend,
@@ -1008,6 +1008,8 @@ def import_sqlite_file_data(
     dst_conn.execute("PRAGMA journal_mode=WAL;")
     dst_conn.execute("PRAGMA busy_timeout=5000;")
     dst_conn.execute("PRAGMA foreign_keys=ON;")
+    
+
     _ensure_sqlite_tables(dst_conn)
     dst_cur = dst_conn.cursor()
 
@@ -1201,6 +1203,8 @@ def _delete_from_sqlite(
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        conn.execute("PRAGMA journal_mode=DELETE;")
         cur = conn.cursor()
         try:
             where_clauses: List[str] = []

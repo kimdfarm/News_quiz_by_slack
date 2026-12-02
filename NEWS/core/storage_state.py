@@ -21,7 +21,7 @@ if _THIS_FILE.parent.name == "core" and _THIS_FILE.parent.parent.name == "NEWS":
 else:
     PROJECT_ROOT = _THIS_FILE.parent.parent
 
-STATE_FILE_PATH = PROJECT_ROOT / "storage_mode_state.json"
+STATE_FILE_PATH = PROJECT_ROOT / "cookie" / "storage_mode_state.json"
 VALID_MODES: Tuple[str, str] = ("postgres", "sqlite")
 
 _SQLITE_ALIASES = {
