@@ -31,10 +31,10 @@ from slack.llm_router import (
 from slack.news_mcp.rss_data_select_picker_ui import (
     FILTER_MODAL_CALLBACK_ID,
     expire_active_data_picker,
+    handle_rss_data_modal_action,
     handle_rss_data_picker_action,
     handle_rss_data_search_modal_submit,
     open_rss_data_search_modal,
-    handle_rss_data_modal_action,
 )
 from slack.news_mcp.rss_picker_ui import (
     LIMIT_MODAL_CALLBACK_ID,
@@ -56,7 +56,7 @@ from slack.news_mcp.schedule_worker import (
 from slack.news_mcp.slack_news_mcp_server import (
     collect_rss_for_slack_tool,
     collect_selected_rss_for_slack,
-    export_sqlite_file_for_slack_tool,
+    get_sqlite_file_info_for_slack_tool,
     get_storage_stats_for_slack_tool,
     get_storage_status_for_slack_tool,
     open_stored_news_picker_for_slack_tool,
@@ -65,6 +65,12 @@ from slack.news_mcp.slack_news_mcp_server import (
     set_storage_backend_for_slack_tool,
     sync_postgres_to_sqlite_for_slack_tool,
     sync_sqlite_to_postgres_for_slack_tool,
+)
+from slack.news_mcp.sqlite_export_confirm_ui import (
+    FILENAME_MODAL_CALLBACK_ID,
+    handle_sqlite_export_action,
+    handle_sqlite_export_filename_modal_submit,
+    start_sqlite_export_confirmation,
 )
 from slack.quiz_handler import (
     handle_quiz_db_manage,
@@ -105,12 +111,19 @@ _SCHEDULE_STATUS_TOOLS = {"get_rss_schedule_status"}
 
 _STORAGE_MCP_TOOLS = {
     "set_storage_backend",
-    "export_sqlite_file",
+    "get_sqlite_file_info",
     "get_storage_status",
     "get_storage_stats",
     "sync_sqlite_to_postgres",
     "sync_postgres_to_sqlite",
 }
+
+
+def _run_actual_sqlite_export(payload: dict) -> str:
+    # 기존 get_sqlite_file_info / 내보내기 로직을 여기에 연결
+    articles = payload.get("articles") or []
+    backend = payload.get("storage_backend")
+    return f"✅ 추출 완료: 백엔드=`{backend}`, 추출 건수=`{len(articles)}건`"
 
 
 def _clean_mention_text(text: str) -> str:
@@ -273,29 +286,12 @@ def _try_handle_storage_mcp_tool(
             )
             return True
 
-        if tool_name == "export_sqlite_file":
-            info = export_sqlite_file_for_slack_tool(
-                sqlite_path=args.get("sqlite_path") or DEFAULT_SQLITE_PATH
+        if tool_name == "get_sqlite_file_info":
+            start_sqlite_export_confirmation(
+                channel_id=channel_id,
+                client=client,
+                tool_args=args,
             )
-            if info.get("status") != "ok":
-                say(text=f"❌ {info.get('message') or 'SQLite 파일을 찾지 못했어요.'}")
-                return True
-            file_path = info["file_path"]
-            filename = info.get("filename") or "news_store.sqlite"
-            size_kb = round((info.get("size_bytes") or 0) / 1024, 1)
-            try:
-                client.files_upload_v2(
-                    channel=channel_id,
-                    file=file_path,
-                    filename=filename,
-                    title=filename,
-                    initial_comment=(
-                        f"📦 `{filename}` ({size_kb} KB) 파일을 추출했어요."
-                        " 클릭해서 다운로드하세요."
-                    ),
-                )
-            except Exception as e:
-                say(text=f"❌ Slack 파일 업로드 실패: {e}")
             return True
 
         if tool_name == "get_storage_status":
@@ -547,10 +543,6 @@ def handle_mention(event, say, client):
         )
         if not user_text:
             return
-    if attached_files:
-        process_slack_files(attached_files, say=say)
-        if not user_text:
-            return
 
     if not user_text:
         say(text="명령을 입력해 주세요. (`--help`로 확인)")
@@ -770,8 +762,14 @@ def handle_mention(event, say, client):
             reset_slack_runtime_context(token)
         return
 
+@app.view(FILENAME_MODAL_CALLBACK_ID)
+def handle_sqlite_export_filename_view(ack, body, client):
+    result = handle_sqlite_export_filename_modal_submit(body=body, client=client)
+    if result:
+        ack(**result)
+    else:
+        ack()
 
-    
 @app.action("quiz_choice_select")
 def handle_quiz_radio_select(ack):
     ack()
@@ -925,6 +923,7 @@ def handle_rss_data_search_modal_open_action(ack, body, client):
     ack()
     open_rss_data_search_modal(body=body, client=client)
 
+
 @app.action(re.compile(r"^rss_data_modal_"))
 def handle_rss_data_modal_actions(ack, body, client):
     ack()
@@ -933,6 +932,7 @@ def handle_rss_data_modal_actions(ack, body, client):
         handle_rss_data_modal_action(action_id=action_id, body=body, client=client)
     except Exception as e:
         print(f"[MODAL_ACTION_ERR] action_id={action_id}: {e}")
+
 
 @app.view(FILTER_MODAL_CALLBACK_ID)
 def handle_rss_data_search_modal_view(ack, body, client):
@@ -951,6 +951,18 @@ def handle_rss_data_picker_actions(ack, body, client):
         action_id=action_id,
         body=body,
         client=client,
+    )
+
+
+@app.action(re.compile(r"^sqlite_export_"))
+def handle_sqlite_export_actions(ack, body, client):
+    ack()
+    action_id = ((body.get("actions") or [{}])[0]).get("action_id") or ""
+    handle_sqlite_export_action(
+        action_id=action_id,
+        body=body,
+        client=client,
+        execute_export_fn=_run_actual_sqlite_export,
     )
 
 

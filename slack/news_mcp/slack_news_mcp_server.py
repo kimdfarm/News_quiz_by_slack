@@ -431,12 +431,12 @@ def set_storage_backend_for_slack_tool(
 
 
 @mcp.tool()
-def export_sqlite_file_for_slack_tool(
+def get_sqlite_file_info_for_slack_tool(
     sqlite_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """로컬 SQLite DB 파일 경로 및 메타정보를 반환합니다."""
     resolved = _resolve_sqlite_path_safe(sqlite_path)
-    res = _call_core_mcp_tool("export_sqlite_file", sqlite_path=resolved)
+    res = _call_core_mcp_tool("get_sqlite_file_info", sqlite_path=resolved)
     if res.get("status") == "ok" and res.get("file_path"):
         return res
     if os.path.isfile(resolved):

@@ -99,16 +99,35 @@ MCP_TOOL_REGISTRY: List[Dict[str, Any]] = [
     {
         "tool": "get_sqlite_file_info",
         "group": "storage",
-        "intent_tags": ["파일", "경로", "용량", "크기", "존재"],
-        "tags": ["sqlite", "파일정보", "news_store.sqlite", "로컬파일"],
+        "intent_tags": [
+            "파일",
+            "경로",
+            "용량",
+            "크기",
+            "존재",
+            "DB상태",
+            "정보추출",
+            "내보내기",
+            "파일생성"
+        ],
+        "tags": [
+            "sqlite",
+            "파일정보",
+            "DB상태추출",
+            "news_store.sqlite",
+            "로컬파일",
+            "파일저장"
+        ],
         "description": (
-            "[저장소 관리-파일정보] 로컬 SQLite DB 파일의 경로, 존재 여부, "
-            "파일 크기(용량) 등 파일 메타정보를 조회한다."
+            "[저장소 관리-DB 상태 추출] 로컬 SQLite DB 파일의 경로, 존재 여부, "
+            "용량 등 파일 메타정보와 저장된 DB 상태 정보를 추출한다. "
+            "추출한 상태 요약이나 관련 내용을 파일로 저장·생성해야 할 때 기준 정보로 활용한다."
         ),
         "examples": [
-            "sqlite 파일 경로 알려줘",
-            "news_store.sqlite 파일 크기 확인해줘",
-            "로컬 sqlite 파일 존재 여부 알려줘",
+            "저장된 sqlite DB 상태 정보 줘",
+            "news_store.sqlite 파일 크기랑 상태 정보 추출해줘",
+            "sqlite DB 상태 내용을 쓰게 파일로 만들어줘",
+            "로컬 sqlite 파일 존재 여부와 상태 요약 파일로 저장해줘",
         ],
         "schema": {
             "tool": "get_sqlite_file_info",
