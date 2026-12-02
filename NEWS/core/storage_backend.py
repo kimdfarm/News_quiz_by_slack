@@ -1155,6 +1155,8 @@ def _delete_from_sqlite(
     clean_limit: Optional[int],
     order: str,
     applied_filters: Dict[str, Any],
+    clean_perspective_ids: Optional[List[int]] = None,
+    clean_urls: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     if not os.path.isfile(db_file):
         return {
@@ -1166,6 +1168,8 @@ def _delete_from_sqlite(
         }
 
     clear_all_sqlite_data, delete_old_records_sqlite = _import_sqlite_delete_helpers()
+    p_ids = clean_perspective_ids or []
+    urls = clean_urls or []
 
     try:
         if effective_delete_all:
@@ -1188,7 +1192,9 @@ def _delete_from_sqlite(
             }
 
         if (
-            clean_days is not None
+            not p_ids
+            and not urls
+            and clean_days is not None
             and not clean_source
             and not clean_category
             and not clean_keyword
@@ -1211,89 +1217,99 @@ def _delete_from_sqlite(
         conn.execute("PRAGMA journal_mode=DELETE;")
         cur = conn.cursor()
         try:
-            where_clauses: List[str] = []
-            params: List[Any] = []
+            deleted_count = 0
 
-            if clean_source:
-                placeholders = ",".join(["?"] * len(source_candidates))
-                like_clauses = " OR ".join(["name LIKE ?"] * len(source_candidates))
-                like_params = [f"{c}/%" for c in source_candidates]
-                cur.execute(
-                    f"""
-                    SELECT id, name
-                    FROM sources
-                    WHERE name IN ({placeholders}) OR {like_clauses};
-                    """,
-                    source_candidates + like_params,
-                )
-                matched_source_ids = [int(r[0]) for r in cur.fetchall()]
-                if not matched_source_ids:
-                    return {
-                        "status": "ok",
-                        "backend": "sqlite",
-                        "deleted_count": 0,
-                        "filters": applied_filters,
-                        "sqlite_path": db_file,
-                        "message": f"'{clean_source}'에 해당하는 저장된 언론사가 없어 삭제하지 않았어요.",
-                    }
-                src_ph = ",".join(["?"] * len(matched_source_ids))
-                where_clauses.append(f"p.source_id IN ({src_ph})")
-                params.extend(matched_source_ids)
-
-            if clean_category:
-                where_clauses.append("c.name = ?")
-                params.append(clean_category)
-
-            if clean_keyword:
-                kw_pat = f"%{clean_keyword}%"
-                where_clauses.append(
-                    "(p.title LIKE ? OR COALESCE(p.summary_facts, '') LIKE ? "
-                    "OR COALESCE(p.author_opinion, '') LIKE ? OR COALESCE(i.keywords, '') LIKE ?)"
-                )
-                params.extend([kw_pat, kw_pat, kw_pat, kw_pat])
-
-            if clean_days is not None:
-                where_clauses.append(
-                    "COALESCE(p.published_at, p.created_at) >= datetime('now', ?)"
-                )
-                params.append(f"-{int(clean_days)} days")
-
-            where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-            order_dir = "ASC" if str(order).strip().lower() == "oldest" else "DESC"
-
-            if clean_limit is not None:
-                select_sql = f"""
-                    SELECT p.id
-                    FROM news_perspectives p
-                    LEFT JOIN sources s ON s.id = p.source_id
-                    LEFT JOIN news_issues i ON i.id = p.issue_id
-                    LEFT JOIN categories c ON c.id = i.category_id
-                    {where_sql}
-                    ORDER BY COALESCE(p.published_at, p.created_at) {order_dir}, p.id {order_dir}
-                    LIMIT ?;
-                """
-                cur.execute(select_sql, params + [clean_limit])
-                target_ids = [int(r[0]) for r in cur.fetchall()]
-                if target_ids:
-                    placeholders = ",".join(["?"] * len(target_ids))
-                    cur.execute(f"DELETE FROM news_perspectives WHERE id IN ({placeholders});", target_ids)
-                    deleted_count = cur.rowcount or 0
-                else:
-                    deleted_count = 0
+            if p_ids or urls:
+                if p_ids:
+                    ph = ",".join(["?"] * len(p_ids))
+                    cur.execute(f"DELETE FROM news_perspectives WHERE id IN ({ph});", p_ids)
+                    deleted_count += int(cur.rowcount or 0)
+                if urls:
+                    ph = ",".join(["?"] * len(urls))
+                    cur.execute(f"DELETE FROM news_perspectives WHERE url IN ({ph});", urls)
+                    deleted_count += int(cur.rowcount or 0)
             else:
-                delete_sql = f"""
-                    DELETE FROM news_perspectives
-                    WHERE id IN (
+                where_clauses: List[str] = []
+                params: List[Any] = []
+
+                if clean_source:
+                    placeholders = ",".join(["?"] * len(source_candidates))
+                    like_clauses = " OR ".join(["name LIKE ?"] * len(source_candidates))
+                    like_params = [f"{c}/%" for c in source_candidates]
+                    cur.execute(
+                        f"""
+                        SELECT id, name
+                        FROM sources
+                        WHERE name IN ({placeholders}) OR {like_clauses};
+                        """,
+                        source_candidates + like_params,
+                    )
+                    matched_source_ids = [int(r[0]) for r in cur.fetchall()]
+                    if not matched_source_ids:
+                        return {
+                            "status": "ok",
+                            "backend": "sqlite",
+                            "deleted_count": 0,
+                            "filters": applied_filters,
+                            "sqlite_path": db_file,
+                            "message": f"'{clean_source}'에 해당하는 저장된 언론사가 없어 삭제하지 않았어요.",
+                        }
+                    src_ph = ",".join(["?"] * len(matched_source_ids))
+                    where_clauses.append(f"p.source_id IN ({src_ph})")
+                    params.extend(matched_source_ids)
+
+                if clean_category:
+                    where_clauses.append("c.name = ?")
+                    params.append(clean_category)
+
+                if clean_keyword:
+                    kw_pat = f"%{clean_keyword}%"
+                    where_clauses.append(
+                        "(p.title LIKE ? OR COALESCE(p.summary_facts, '') LIKE ? "
+                        "OR COALESCE(p.author_opinion, '') LIKE ? OR COALESCE(i.keywords, '') LIKE ?)"
+                    )
+                    params.extend([kw_pat, kw_pat, kw_pat, kw_pat])
+
+                if clean_days is not None:
+                    where_clauses.append(
+                        "COALESCE(p.published_at, p.created_at) >= datetime('now', ?)"
+                    )
+                    params.append(f"-{int(clean_days)} days")
+
+                where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+                order_dir = "ASC" if str(order).strip().lower() == "oldest" else "DESC"
+
+                if clean_limit is not None:
+                    select_sql = f"""
                         SELECT p.id
                         FROM news_perspectives p
                         LEFT JOIN sources s ON s.id = p.source_id
                         LEFT JOIN news_issues i ON i.id = p.issue_id
                         LEFT JOIN categories c ON c.id = i.category_id
                         {where_sql}
-                    );
-                """
-                cur.execute(delete_sql, params)
-                deleted_count = cur.rowcount or 0
+                        ORDER BY COALESCE(p.published_at, p.created_at) {order_dir}, p.id {order_dir}
+                        LIMIT ?;
+                    """
+                    cur.execute(select_sql, params + [clean_limit])
+                    target_ids = [int(r[0]) for r in cur.fetchall()]
+                    if target_ids:
+                        placeholders = ",".join(["?"] * len(target_ids))
+                        cur.execute(f"DELETE FROM news_perspectives WHERE id IN ({placeholders});", target_ids)
+                        deleted_count = int(cur.rowcount or 0)
+                else:
+                    delete_sql = f"""
+                        DELETE FROM news_perspectives
+                        WHERE id IN (
+                            SELECT p.id
+                            FROM news_perspectives p
+                            LEFT JOIN sources s ON s.id = p.source_id
+                            LEFT JOIN news_issues i ON i.id = p.issue_id
+                            LEFT JOIN categories c ON c.id = i.category_id
+                            {where_sql}
+                        );
+                    """
+                    cur.execute(delete_sql, params)
+                    deleted_count = int(cur.rowcount or 0)
 
             cur.execute(
                 """
@@ -1338,7 +1354,6 @@ def _delete_from_sqlite(
             "message": f"SQLite 삭제 실패: {e}",
         }
 
-
 def _delete_from_postgres(
     effective_delete_all: bool,
     clean_source: Optional[str],
@@ -1349,6 +1364,8 @@ def _delete_from_postgres(
     clean_limit: Optional[int],
     order: str,
     applied_filters: Dict[str, Any],
+    clean_perspective_ids: Optional[List[int]] = None,
+    clean_urls: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     db_url = (os.getenv("DATABASE_URL") or "").strip()
     if not db_url:
@@ -1359,6 +1376,9 @@ def _delete_from_postgres(
             "filters": applied_filters,
             "message": "DATABASE_URL 환경변수가 설정되지 않았어요.",
         }
+
+    p_ids = clean_perspective_ids or []
+    urls = clean_urls or []
 
     try:
         conn = get_db_connection()
@@ -1385,88 +1405,98 @@ def _delete_from_postgres(
                     "filters": applied_filters,
                 }
 
-            where_clauses: List[str] = []
-            params: List[Any] = []
+            deleted_count = 0
 
-            if clean_source:
-                placeholders = ",".join(["%s"] * len(source_candidates))
-                like_clauses = " OR ".join(["name LIKE %s"] * len(source_candidates))
-                like_params = [f"{c}/%" for c in source_candidates]
-                cur.execute(
-                    f"""
-                    SELECT id
-                    FROM sources
-                    WHERE name IN ({placeholders}) OR {like_clauses};
-                    """,
-                    source_candidates + like_params,
-                )
-                matched_source_ids = [int(r[0]) for r in cur.fetchall()]
-                if not matched_source_ids:
-                    return {
-                        "status": "ok",
-                        "backend": "postgres",
-                        "deleted_count": 0,
-                        "filters": applied_filters,
-                        "message": f"'{clean_source}'에 해당하는 저장된 언론사가 없어 삭제하지 않았어요.",
-                    }
-                src_ph = ",".join(["%s"] * len(matched_source_ids))
-                where_clauses.append(f"p.source_id IN ({src_ph})")
-                params.extend(matched_source_ids)
-
-            if clean_category:
-                where_clauses.append("c.name = %s")
-                params.append(clean_category)
-
-            if clean_keyword:
-                kw_pat = f"%{clean_keyword}%"
-                where_clauses.append(
-                    "(p.title LIKE %s OR COALESCE(p.summary_facts, '') LIKE %s "
-                    "OR COALESCE(p.author_opinion, '') LIKE %s OR COALESCE(i.keywords::text, '') LIKE %s)"
-                )
-                params.extend([kw_pat, kw_pat, kw_pat, kw_pat])
-
-            if clean_days is not None:
-                where_clauses.append(
-                    "COALESCE(p.published_at, p.created_at) >= NOW() - (%s || ' days')::interval"
-                )
-                params.append(int(clean_days))
-
-            where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-            order_dir = "ASC" if str(order).strip().lower() == "oldest" else "DESC"
-
-            if clean_limit is not None:
-                select_sql = f"""
-                    SELECT p.id
-                    FROM news_perspectives p
-                    LEFT JOIN sources s ON s.id = p.source_id
-                    LEFT JOIN news_issues i ON i.id = p.issue_id
-                    LEFT JOIN categories c ON c.id = i.category_id
-                    {where_sql}
-                    ORDER BY COALESCE(p.published_at, p.created_at) {order_dir}, p.id {order_dir}
-                    LIMIT %s;
-                """
-                cur.execute(select_sql, params + [clean_limit])
-                target_ids = [int(r[0]) for r in cur.fetchall()]
-                if target_ids:
-                    placeholders = ",".join(["%s"] * len(target_ids))
-                    cur.execute(f"DELETE FROM news_perspectives WHERE id IN ({placeholders});", target_ids)
-                    deleted_count = cur.rowcount or 0
-                else:
-                    deleted_count = 0
+            if p_ids or urls:
+                if p_ids:
+                    ph = ",".join(["%s"] * len(p_ids))
+                    cur.execute(f"DELETE FROM news_perspectives WHERE id IN ({ph});", p_ids)
+                    deleted_count += int(cur.rowcount or 0)
+                if urls:
+                    ph = ",".join(["%s"] * len(urls))
+                    cur.execute(f"DELETE FROM news_perspectives WHERE url IN ({ph});", urls)
+                    deleted_count += int(cur.rowcount or 0)
             else:
-                delete_sql = f"""
-                    DELETE FROM news_perspectives
-                    WHERE id IN (
+                where_clauses: List[str] = []
+                params: List[Any] = []
+
+                if clean_source:
+                    placeholders = ",".join(["%s"] * len(source_candidates))
+                    like_clauses = " OR ".join(["name LIKE %s"] * len(source_candidates))
+                    like_params = [f"{c}/%" for c in source_candidates]
+                    cur.execute(
+                        f"""
+                        SELECT id
+                        FROM sources
+                        WHERE name IN ({placeholders}) OR {like_clauses};
+                        """,
+                        source_candidates + like_params,
+                    )
+                    matched_source_ids = [int(r[0]) for r in cur.fetchall()]
+                    if not matched_source_ids:
+                        return {
+                            "status": "ok",
+                            "backend": "postgres",
+                            "deleted_count": 0,
+                            "filters": applied_filters,
+                            "message": f"'{clean_source}'에 해당하는 저장된 언론사가 없어 삭제하지 않았어요.",
+                        }
+                    src_ph = ",".join(["%s"] * len(matched_source_ids))
+                    where_clauses.append(f"p.source_id IN ({src_ph})")
+                    params.extend(matched_source_ids)
+
+                if clean_category:
+                    where_clauses.append("c.name = %s")
+                    params.append(clean_category)
+
+                if clean_keyword:
+                    kw_pat = f"%{clean_keyword}%"
+                    where_clauses.append(
+                        "(p.title LIKE %s OR COALESCE(p.summary_facts, '') LIKE %s "
+                        "OR COALESCE(p.author_opinion, '') LIKE %s OR COALESCE(i.keywords::text, '') LIKE %s)"
+                    )
+                    params.extend([kw_pat, kw_pat, kw_pat, kw_pat])
+
+                if clean_days is not None:
+                    where_clauses.append(
+                        "COALESCE(p.published_at, p.created_at) >= NOW() - (%s || ' days')::interval"
+                    )
+                    params.append(int(clean_days))
+
+                where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+                order_dir = "ASC" if str(order).strip().lower() == "oldest" else "DESC"
+
+                if clean_limit is not None:
+                    select_sql = f"""
                         SELECT p.id
                         FROM news_perspectives p
                         LEFT JOIN sources s ON s.id = p.source_id
                         LEFT JOIN news_issues i ON i.id = p.issue_id
                         LEFT JOIN categories c ON c.id = i.category_id
                         {where_sql}
-                    );
-                """
-                cur.execute(delete_sql, params)
-                deleted_count = cur.rowcount or 0
+                        ORDER BY COALESCE(p.published_at, p.created_at) {order_dir}, p.id {order_dir}
+                        LIMIT %s;
+                    """
+                    cur.execute(select_sql, params + [clean_limit])
+                    target_ids = [int(r[0]) for r in cur.fetchall()]
+                    if target_ids:
+                        placeholders = ",".join(["%s"] * len(target_ids))
+                        cur.execute(f"DELETE FROM news_perspectives WHERE id IN ({placeholders});", target_ids)
+                        deleted_count = int(cur.rowcount or 0)
+                else:
+                    delete_sql = f"""
+                        DELETE FROM news_perspectives
+                        WHERE id IN (
+                            SELECT p.id
+                            FROM news_perspectives p
+                            LEFT JOIN sources s ON s.id = p.source_id
+                            LEFT JOIN news_issues i ON i.id = p.issue_id
+                            LEFT JOIN categories c ON c.id = i.category_id
+                            {where_sql}
+                        );
+                    """
+                    cur.execute(delete_sql, params)
+                    deleted_count = int(cur.rowcount or 0)
 
             cur.execute(
                 """
@@ -1509,17 +1539,26 @@ def delete_news_by_filter(
     delete_all: bool = False,
     target_backend: Optional[str] = None,
     sqlite_path: Optional[str] = None,
+    perspective_ids: Optional[List[int]] = None,
+    urls: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     chosen_backend = resolve_target_backend(target_backend)
-    want_delete_all = bool(delete_all)
+    clean_p_ids = [
+        int(str(x).strip())
+        for x in (perspective_ids or [])
+        if x is not None and str(x).strip().isdigit()
+    ]
+    clean_urls = [str(u).strip() for u in (urls or []) if u and str(u).strip()]
+    has_explicit_items = bool(clean_p_ids or clean_urls)
 
-    clean_source = None if want_delete_all else ((source or "").strip() or None)
-    clean_category = None if want_delete_all else ((category or "").strip() or None)
-    clean_keyword = None if want_delete_all else ((keyword or "").strip() or None)
-    clean_days = None if want_delete_all else (int(days) if days is not None and int(days) > 0 else None)
-    clean_limit = None if want_delete_all else (int(limit) if limit is not None and int(limit) > 0 else None)
+    want_delete_all = bool(delete_all) and not has_explicit_items
+    clean_source = None if (want_delete_all or has_explicit_items) else ((source or "").strip() or None)
+    clean_category = None if (want_delete_all or has_explicit_items) else ((category or "").strip() or None)
+    clean_keyword = None if (want_delete_all or has_explicit_items) else ((keyword or "").strip() or None)
+    clean_days = None if (want_delete_all or has_explicit_items) else (int(days) if days is not None and int(days) > 0 else None)
+    clean_limit = None if (want_delete_all or has_explicit_items) else (int(limit) if limit is not None and int(limit) > 0 else None)
 
-    has_any_filter = any([
+    has_any_filter = has_explicit_items or any([
         bool(clean_source),
         bool(clean_category),
         bool(clean_keyword),
@@ -1533,13 +1572,15 @@ def delete_news_by_filter(
             "status": "rejected",
             "backend": chosen_backend,
             "deleted_count": 0,
-            "message": "삭제 조건(언론사, 분야, 키워드, 기간, 건수)이 없어요. 조건을 지정해 주세요.",
+            "message": "삭제 조건(언론사, 분야, 키워드, 기간, 건수 또는 직접 선택 기사)이 없어요. 조건을 지정해 주세요.",
         }
 
     known_names = _known_press_prefixes()
     source_candidates = _expand_source_candidates(clean_source, known_names) if clean_source else []
 
     applied_filters = {
+        "perspective_ids": clean_p_ids,
+        "urls": clean_urls,
         "source": clean_source,
         "matched_sources": source_candidates if clean_source else [],
         "category": clean_category,
@@ -1561,6 +1602,8 @@ def delete_news_by_filter(
             clean_limit=clean_limit,
             order=order,
             applied_filters=applied_filters,
+            clean_perspective_ids=clean_p_ids,
+            clean_urls=clean_urls,
         )
 
     return _delete_from_postgres(
@@ -1573,4 +1616,6 @@ def delete_news_by_filter(
         clean_limit=clean_limit,
         order=order,
         applied_filters=applied_filters,
+        clean_perspective_ids=clean_p_ids,
+        clean_urls=clean_urls,
     )

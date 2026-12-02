@@ -366,8 +366,10 @@ def delete_news_records_tool(
     delete_all: bool = False,
     target_backend: Optional[str] = None,
     sqlite_path: Optional[str] = None,
+    perspective_ids: Optional[list[int]] = None,
+    urls: Optional[list[str]] = None,
 ) -> Dict[str, Any]:
-    """조건에 따라 저장된 뉴스 데이터를 삭제하고 결과를 dict로 반환합니다."""
+    """조건 또는 직접 선택한 기사(ID/URL)에 따라 저장된 뉴스 데이터를 삭제하고 결과를 dict로 반환합니다."""
     return delete_news_by_filter(
         source=source,
         category=category,
@@ -378,6 +380,8 @@ def delete_news_records_tool(
         delete_all=delete_all,
         target_backend=target_backend,
         sqlite_path=sqlite_path,
+        perspective_ids=perspective_ids,
+        urls=urls,
     )
 
 
