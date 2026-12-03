@@ -16,7 +16,7 @@ for _p in (
 
 from mcp.server.mcpserver import MCPServer
 
-from QUIZ.quiz_engine import (
+from QUIZ.engine.quiz_engine_main import (
     QUIZ_TYPES,
     QuizProjectDBMS,
     format_quiz_for_slack,

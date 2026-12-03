@@ -1,37 +1,61 @@
-```text
+```
 News_quiz_by_slack/
 ├── database.py                          # 통합 DB 매니저(UnifiedDatabase: SQLite / PostgreSQL 스키마 초기화, 유사도·해시 기반 병합 적재, Neon 초기화)
 │
 ├── slack/
-│   ├── slack_llm_bot.py                 # Slack Bolt 앱 진입점 (@app.event, @app.action, @app.view 라우팅, !stop 처리, 삭제/추출 확인 UI·파일명 모달·피커 액션 분기)
+│   ├── __init__.py
 │   ├── llm_router.py                    # 경량 Tool RAG 및 로컬/클라우드 LLM 기반 1차 도구 라우팅·인자 추출 (수동 RSS 선택 감지 및 SLACK_NEWS_MCP_REGISTRY 병합)
-│   ├── quiz_handler.py                  # 퀴즈 출제, 스레드/UI 채점, 반박 논증, PROJECT DB 세부 의도 라우팅 및 문항 JSON 추출/재로딩
-│   ├── storage_file_ops.py              # (레거시/상위 호환) Slack 파일 첨부 처리 및 저장소 백엔드 관리 핸들러
+│   ├── slack_llm_bot.py                 # Slack Bolt 앱 진입점 (@app.event, @app.action, @app.view 라우팅, !stop 처리, 삭제/추출 확인 UI·파일명 모달·피커 액션 분기)
+│   ├── quiz_handler.py                  # (기존 구조 참고: 퀴즈 출제, 스레드/UI 채점, 반박 논증, PROJECT DB 세부 의도 라우팅 및 문항 JSON 추출/재로딩)
+│   ├── storage_file_ops.py              # (기존 구조 참고: 레거시/상위 호환 Slack 파일 첨부 처리 및 저장소 백엔드 관리 핸들러)
 │   ├── news_mcp/
 │   │   ├── __init__.py
-│   │   ├── schedule_worker.py           # 단발/주기적 뉴스 RSS 수집 스케줄링 워커 (기준시각·deadline 보정, 2-메시지 리포터, 안전 건수 추출, 동시성 락)
 │   │   ├── progress_reporter.py         # Slack 단발 수집용 2-메시지(진행 중 chat.update + 완료 chat.postMessage) 리포터
-│   │   ├── rss_picker_ui.py             # Slack 인터랙티브 RSS 수동 선택 및 커스텀 스케줄 UI (언론사/카테고리 전환, 개수 조절, 단발/주기 전환, 기간·주기 버튼 및 모달)
 │   │   ├── rss_data_select_picker_ui.py # Slack 저장 뉴스(SQLite/PostgreSQL) 최신순 조회·선택 UI (< 표시필드 > 전환, 검색/조건 모달, < 페이지 > 및 ( n/최대수 ), 피커 만료 처리)
+│   │   ├── rss_picker_ui.py             # Slack 인터랙티브 RSS 수동 선택 및 커스텀 스케줄 UI (언론사/카테고리 전환, 개수 조절, 단발/주기 전환, 기간·주기 버튼 및 모달)
+│   │   ├── schedule_worker.py           # 단발/주기적 뉴스 RSS 수집 스케줄링 워커 (기준시각·deadline 보정, 2-메시지 리포터, 안전 건수 추출, 동시성 락)
+│   │   ├── slack_news_mcp_server.py     # Slack 런타임 컨텍스트(ContextVar) 관리, 삭제/추출 확인 UI 및 Core MCP 실행 브리지, 수집·스케줄·피커 MCP 진입점
+│   │   ├── slack_news_mcp_tools.py      # Slack 전용 뉴스 MCP 도구 래퍼
 │   │   ├── sqlite_delete_confirm_ui.py  # 뉴스 삭제 전 안전장치 확인 UI (요청 조건·삭제 건수 요약, [직접 고르기] 전체 DB 피커 연동, [삭제하기], [취소하기])
 │   │   ├── sqlite_export_confirm_ui.py  # .sqlite 파일 추출 전 확인 UI (예/아니오, 파일명 커스텀 모달, 임시 SQLite 생성 및 미리보기 방지 업로드)
-│   │   ├── storage_file_ops.py          # Slack 첨부파일(.sqlite/.json) 다운로드·스키마 추출·로컬 SQLite 중복 필터 적재 유틸리티
-│   │   ├── slack_news_mcp_server.py     # Slack 런타임 컨텍스트(ContextVar) 관리, 삭제/추출 확인 UI 및 Core MCP 실행 브리지, 수집·스케줄·피커 MCP 진입점
-│   │   └── slack_news_mcp_tools.py      # Slack 전용 뉴스 MCP 도구 래퍼
+│   │   └── storage_file_ops.py          # Slack 첨부파일(.sqlite/.json) 다운로드·스키마 추출·로컬 SQLite 중복 필터 적재 유틸리티
 │   └── quiz_mcp/
-│       ├── quiz_common.py      (공통 경로, DBMS 인스턴스, 중복 방지, URL/네트워크 헬퍼)
-│       ├── quiz_rag.py         (스토리지 모드 판별 및 Postgres / FAISS 하이브리드 RAG 검색)
-│       ├── quiz_generation.py  (퀴즈 생성/재생성, 제목 생성 및 파일 분리 저장, 스레드 게시)
-│       ├── quiz_grading.py     (객관식/서술형 채점, 동적 피드백, 반박 검토, UI/모달 핸들러)
-│       ├── quiz_db_io.py       (스키마 검증, JSON 가져오기/내보내기, DB 관리 및 Slack 파일 다운로드)
-│       └── slack_quiz_mcp_server.py
+│       ├── delete_ui.py                 # 퀴즈 삭제 확인/선택 인터랙티브 UI 모듈
+│       ├── Quiz_list.py                 # 생성된 퀴즈 목록 조회 및 선택 UI/로직 모듈
+│       ├── quiz_news_fetcher.py         # 퀴즈 생성용 뉴스 기사 조회·수집 연계 모듈
+│       ├── search_making_quiz.py        # 검색·주제 기반 퀴즈 생성 파이프라인 모듈
+│       ├── slack_quiz_mcp_server.py     # Slack 퀴즈 MCP 서버 진입점 및 도구 핸들러
+│       └── slack_quiz_ui_kit.py         # Slack 퀴즈 Block Kit / 모달 UI 컴포넌트 모음
+│
 ├── QUIZ/
-│   ├── quiz_workflow.py                 # LangGraph StateGraph 기반 퀴즈 생성 워크플로우(키워드/RAG 탐색 → 문항 생성 → 품질 검증·재시도) 및 DBMS 저장
-│   ├── quiz_engine.py                   # LangGraph 기반 퀴즈 생성 그래프(RAG 탐색 → 설계 → 지문 → 문항 → 선지 → 검증) 및 재출제
-│   ├── quiz_json_dbms.py                # PROJECT/<주제>.json 및 _index.json을 관리하는 원자적 JSON DBMS
-│   ├── hybrid_rag_store.py              # PostgreSQL(pgvector) 및 로컬 FAISS + 키워드 하이브리드 RAG 저장소
-│   ├── quiz_semantic_classifier.py      # 임베딩 기반 기사 전개 흐름 분류 및 사용자 반박 의도 판별
-│   └── types/                           # 문제 유형별 플러그인 명세 (csat_passage_set, multi_perspective 등)
+│   ├── does/                            # 문서/가이드/명세 등 보조 자료 디렉터리
+│   ├── engine/                          # 퀴즈 생성 엔진 모듈 묶음
+│   │   ├── engine_common.py             # 공통 상태(TypedDict), 상수, JSON/한국어/이력/유사도 헬퍼
+│   │   ├── engine_essay.py              # 서술형 문항 정리, 루브릭 및 레코드 정규화
+│   │   ├── engine_fill_blank.py         # 빈칸 채우기 문항 생성 및 정규화
+│   │   ├── engine_multi_perspective.py  # 다관점 문항 생성 및 정규화
+│   │   ├── engine_multiple_choice.py    # 객관식 선지 수/정답 수 처리, 슬롯 기반 선지 생성·검증·정규화
+│   │   ├── engine_ox.py                 # OX 문항 생성 및 정규화
+│   │   ├── engine_short_answer.py       # 단답형 문항 생성 및 정규화
+│   │   └── quiz_engine_main.py          # LangGraph 생성 그래프 및 재생성 로직 통합 진입점
+│   ├── mcp/
+│   │   └── quiz_mcp_server.py           # FastMCP 기반 Core QUIZ MCP 서버 (생성·색인·조회·관리 도구 노출)
+│   ├── rag/                             # 검색·의미 분류 모듈 묶음
+│   │   ├── hybrid_rag_store.py          # FAISS / PostgreSQL 하이브리드 RAG 검색·색인 스토어
+│   │   └── quiz_semantic_classifier.py  # 지문 전개 흐름 분류 및 스레드 의도·반박 분류기
+│   ├── router/
+│   │   └── quiz_tool_router.py          # 자연어 요청 -> QUIZ 도구/인자 라우팅
+│   ├── sources/
+│   │   ├── __init__.py
+│   │   └── base.py                      # QuizSourceProvider 규약 + 문서 정규화 + 소스 레지스트리
+│   ├── storage/                         # 저장·후처리·채점 모듈 묶음
+│   │   ├── quiz_grader.py               # 객관식/서술형 채점 및 반박 논증 검증 코어
+│   │   ├── quiz_json_dbms.py            # PROJECT/*.json 저장·조회·삭제·번들 내보내기 관리
+│   │   └── quiz_postprocess.py          # 제목/파일명 정리, 출처 URL/발췌 보완, 서술형 출제 의도 보강
+│   ├── types/                           # 문항 유형별 스펙(객관식, 서술형, 수능형 지문세트 등)
+│   ├── llm_router.py                    # QUIZ 전용 LLM 라우터 및 JSON 파싱/폴백 호출
+│   ├── quiz_workflow.py                 # 전체 퀴즈 생성·채점·후속 처리 워크플로 조율
+│   └── structure.md                     # QUIZ 코어 구조 문서
 │
 ├── NEWS/                                # 독립 코어 뉴스 모듈 (Slack 의존성 분리, 외부 MCP 클라이언트/서버 연동 지원 구조)
 │   ├── core/
@@ -67,5 +91,4 @@ News_quiz_by_slack/
 └── cookie/
     ├── faiss_quiz_rag/                  # 로컬 FAISS 벡터 인덱스 저장 디렉터리
     ├── uploaded_quizzes/                # Slack으로 업로드된 퀴즈 JSON 임시 보관 경로
-    └── storage_mode_state.json              # 현재 활성화된 저장소 모드(sqlite / postgres) 상태 파일
-```
+    └── storage_mode_state.json          # 현재 활성화된 저장소 모드(sqlite / postgres) 상태 파일

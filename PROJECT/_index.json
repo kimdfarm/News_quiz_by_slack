@@ -1,102 +1,11 @@
 {
-  "threads": {
-    "1795965004.216719": {
-      "quiz_id": "quiz_4c7720e287",
-      "topic": "AI_자기개선과_인간_통제_위험",
-      "file": "AI_자기개선과_인간_통제_위험.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1796208638.665229": {
-      "quiz_id": "quiz_65ab41043a",
-      "topic": "AI_부정행위_수사와_미국_진출",
-      "file": "AI_부정행위_수사와_미국_진출.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1796209671.084979": {
-      "quiz_id": "quiz_0da303fa85",
-      "topic": "샤오펑_아이언_로봇_성공_요인",
-      "file": "샤오펑_아이언_로봇_성공_요인.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1796209958.881799": {
-      "quiz_id": "quiz_1ae3de1783",
-      "topic": "AI칩도입과코스피변동성",
-      "file": "AI칩도입과코스피변동성.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1796216750.906769": {
-      "quiz_id": "quiz_5688b61c40",
-      "topic": "AI_핵심_쟁점과_한계",
-      "file": "AI_핵심_쟁점과_한계.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1796218107.106709": {
-      "quiz_id": "quiz_f4bad8b8a8",
-      "topic": "기업_AI_도입과_보안_비용_관리",
-      "file": "기업_AI_도입과_보안_비용_관리.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1796218274.793209": {
-      "quiz_id": "quiz_2b53f5bc83",
-      "topic": "AI_기술과_시장_변동성의_이중고",
-      "file": "AI_기술과_시장_변동성의_이중고.json",
-      "channel_id": "C0C5QEAQYBH"
-    },
-    "1796222134.761939": {
-      "quiz_id": "quiz_ca3cefae08",
-      "topic": "휴머노이드_로봇과_AI_농업_드론",
-      "file": "휴머노이드_로봇과_AI_농업_드론.json",
-      "channel_id": "C0C5QEAQYBH"
-    }
-  },
+  "threads": {},
   "quizzes": {
-    "quiz_4c7720e287": {
-      "topic": "AI_자기개선과_인간_통제_위험",
-      "file": "AI_자기개선과_인간_통제_위험.json",
+    "quiz_b240ed59ab": {
+      "topic": "창호",
+      "file": "창호.json",
       "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-25e00592"
-    },
-    "quiz_65ab41043a": {
-      "topic": "AI_부정행위_수사와_미국_진출",
-      "file": "AI_부정행위_수사와_미국_진출.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-617d13e8"
-    },
-    "quiz_0da303fa85": {
-      "topic": "샤오펑_아이언_로봇_성공_요인",
-      "file": "샤오펑_아이언_로봇_성공_요인.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-6ab0c507"
-    },
-    "quiz_1ae3de1783": {
-      "topic": "AI칩도입과코스피변동성",
-      "file": "AI칩도입과코스피변동성.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-ce0ca3ec"
-    },
-    "quiz_5688b61c40": {
-      "topic": "AI",
-      "file": "AI.json",
-      "question_type": "multi_perspective",
-      "langsmith_project": "quiz-AI-eb99cefd"
-    },
-    "quiz_f4bad8b8a8": {
-      "topic": "기업_AI_도입과_보안_비용_관리",
-      "file": "기업_AI_도입과_보안_비용_관리.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-AI-fca6d077"
-    },
-    "quiz_2b53f5bc83": {
-      "topic": "AI_기술과_시장_변동성의_이중고",
-      "file": "AI_기술과_시장_변동성의_이중고.json",
-      "question_type": "multi_perspective",
-      "langsmith_project": "quiz-AI-0c78f6f9"
-    },
-    "quiz_ca3cefae08": {
-      "topic": "IT",
-      "file": "IT.json",
-      "question_type": "csat_passage_set",
-      "langsmith_project": "quiz-IT-ec6d1014"
+      "langsmith_project": "quiz-random_csat_passage_set-d0927f76"
     }
   }
 }

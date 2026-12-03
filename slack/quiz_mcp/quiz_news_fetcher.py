@@ -231,7 +231,7 @@ def wrap_fetch_articles_fn(
 def patch_quiz_engine_fetcher() -> bool:
     """QUIZ.quiz_engine.generate_and_save_quiz_with_graph에 뉴스 조회 폴백을 연결합니다."""
     try:
-        import QUIZ.quiz_engine as quiz_engine_mod
+        import QUIZ.engine.quiz_engine_main as quiz_engine_mod
     except Exception:
         return False
 

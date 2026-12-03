@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from QUIZ.quiz_json_dbms import QuizProjectDBMS, sanitize_topic_filename
+from QUIZ.storage.quiz_json_dbms import QuizProjectDBMS, sanitize_topic_filename
 
 _ROOT_DIR = Path(__file__).resolve().parent.parent
 _DEFAULT_PROJECT_DIR = Path(os.getenv("QUIZ_PROJECT_DIR") or (_ROOT_DIR / "PROJECT"))
