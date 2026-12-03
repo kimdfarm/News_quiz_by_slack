@@ -437,6 +437,188 @@ QUIZ_TOOL_REGISTRY: List[Dict[str, Any]] = [
         "examples": ["이 자료들로 OX 템플릿 문제 만들어줘"],
         "schema": dict(_COMMON_QUIZ_GEN_SCHEMA),
     },
+
+
+    # QUIZ ID에 따라 제작성 피드백 비평 체첨 등등 
+
+
+    {
+        "tool": "rewrite_quiz_by_id",
+        "description": (
+            "기존 quiz_id 문제를 바탕으로 지시사항, 형식/유형, 선지 수/정답 수, "
+            "채점 기준(rubric)을 반영해 재작성하고 저장합니다."
+        ),
+        "intent_tags": ["문제 재작성", "quiz_id 재작성", "문항 수정 출제", "형식 변경 재작성"],
+        "examples": [
+            "quiz_abc123 문제를 더 쉽게 재작성해줘",
+            "quiz_abc123 서술형으로 다시 써줘",
+        ],
+        "schema": {
+            "quiz_id": "string",
+            "instruction": "string",
+            "topic": "string | null",
+            "target_format": "essay | multiple_choice | null",
+            "question_type": "string | null",
+            "num_choices": "integer | null",
+            "num_correct": "integer | null",
+            "custom_rubric": "list[string] | null",
+            "storage_mode": "sqlite | postgres | null",
+        },
+    },
+    {
+        "tool": "feedback_quiz_by_id",
+        "description": (
+            "quiz_id 문제에 대한 출제/학습 피드백을 제공하고, 사용자의 반박이나 "
+            "의견이 있으면 지문·문항·정답·해설 근거를 바탕으로 논리적으로 반박합니다."
+        ),
+        "intent_tags": ["문제 피드백", "퀴즈 반박", "출제 논리 반박", "문제 검토 의견"],
+        "examples": [
+            "quiz_abc123 문제 피드백 줘",
+            "quiz_abc123 정답이 지문과 맞지 않는다는 반박에 논리적으로 반박해줘",
+        ],
+        "schema": {
+            "quiz_id": "string",
+            "focus": "string | null",
+            "rebuttal_text": "string | null",
+            "user_id": "string | null",
+            "topic": "string | null",
+            "persist_to_record": "boolean",
+        },
+    },
+    {
+        "tool": "critique_quiz_by_id",
+        "description": (
+            "quiz_id 문제(지문, 문항, 선지, 정답, 해설, 채점 기준)의 논리적 허점, "
+            "모순, 모호함, 비약을 엄격하게 비평합니다."
+        ),
+        "intent_tags": ["문제 비평", "퀴즈 크리틱", "문항 오류 검토", "논리 검증"],
+        "examples": [
+            "quiz_abc123 문제 비평해줘",
+            "quiz_abc123 선지와 해설의 논리적 허점을 비평해줘",
+        ],
+        "schema": {
+            "quiz_id": "string",
+            "critique_angle": "string | null",
+            "user_id": "string | null",
+            "topic": "string | null",
+            "persist_to_record": "boolean",
+        },
+    },
+    {
+        "tool": "set_quiz_grading_mode_by_id",
+        "description": (
+            "quiz_id 문제의 채점 모드를 'auto'(제출 즉시 채점) 또는 'batch'"
+            "(제출 누적 후 채점 요청 시 한꺼번에 채점)로 설정합니다."
+        ),
+        "intent_tags": ["채점 모드 변경", "자동 채점 설정", "일괄 채점 설정", "한꺼번에 채점 모드"],
+        "examples": [
+            "quiz_abc123 채점 모드를 batch로 바꿔줘",
+            "quiz_abc123 바로 채점되도록 auto 모드로 설정해줘",
+        ],
+        "schema": {
+            "quiz_id": "string",
+            "grading_mode": "auto | batch",
+            "topic": "string | null",
+        },
+    },
+    {
+        "tool": "submit_quiz_answer_message_by_id",
+        "description": (
+            "각 quiz_id 전용 JSON 파일에 제출 답안 메시지를 저장하고, "
+            "'auto' 모드면 즉시 채점하며 'batch' 모드면 미채점 상태로 누적합니다."
+        ),
+        "intent_tags": ["답안 메시지 저장", "제출 답안 기록", "퀴즈 답안 제출"],
+        "examples": [
+            "quiz_abc123에 사용자 답안 메시지를 저장해줘",
+            "quiz_abc123 답안 제출 기록해줘",
+        ],
+        "schema": {
+            "quiz_id": "string",
+            "user_id": "string",
+            "user_answer": "string",
+            "selected_indices": "list[integer] | null",
+            "message_text": "string | null",
+            "grading_mode": "auto | batch | null",
+            "channel_id": "string | null",
+            "thread_ts": "string | null",
+            "message_ts": "string | null",
+            "topic": "string | null",
+        },
+    },
+    {
+        "tool": "grade_pending_submissions_by_id",
+        "description": (
+            "채점 요청 시 quiz_id 전용 제출 JSON 파일에서 아직 채점되지 않은 "
+            "제출 답안 메시지들을 한꺼번에 모두 채점합니다."
+        ),
+        "intent_tags": ["미채점 일괄 채점", "한꺼번에 채점", "제출 답안 모두 채점", "batch 채점 실행"],
+        "examples": [
+            "quiz_abc123 제출된 답안들 한꺼번에 채점해줘",
+            "quiz_abc123 지금까지 제출한 답안 모두 채점해줘",
+        ],
+        "schema": {
+            "quiz_id": "string",
+            "include_already_graded": "boolean",
+            "topic": "string | null",
+        },
+    },
+    {
+        "tool": "evaluate_submitted_answer_by_id",
+        "description": (
+            "quiz_id 문제에 제출된 답안지 1건(직접 입력 답안 또는 저장된 제출 건)을 평가합니다."
+        ),
+        "intent_tags": ["답안지 평가", "단일 답안 채점", "제출 답안 평가"],
+        "examples": [
+            "quiz_abc123 제출 답안 평가해줘",
+            "quiz_abc123 특정 답안 채점해줘",
+        ],
+        "schema": {
+            "quiz_id": "string",
+            "user_id": "string | null",
+            "user_answer": "string | null",
+            "selected_indices": "list[integer] | null",
+            "submission_id": "string | null",
+            "topic": "string | null",
+            "persist_evaluation": "boolean",
+        },
+    },
+    {
+        "tool": "evaluate_all_submissions_by_id",
+        "description": (
+            "quiz_id 문제에 누적된 제출 답안지들을 한꺼번에 일괄 평가하고 평균 및 상세 결과를 반환합니다."
+        ),
+        "intent_tags": ["전체 답안 일괄 평가", "제출 답안지 한꺼번에 평가", "전체 채점"],
+        "examples": [
+            "quiz_abc123 제출된 답안지 전부 평가해줘",
+        ],
+        "schema": {
+            "quiz_id": "string",
+            "topic": "string | null",
+            "persist_evaluations": "boolean",
+        },
+    },
+    {
+        "tool": "update_essay_grading_mode_by_id",
+        "description": (
+            "quiz_id 서술형 문제의 채점·평가 방식, 루브릭, 채점 지침, 배점, 엄격도를 요청대로 변경합니다."
+        ),
+        "intent_tags": ["서술형 평가 방식 변경", "채점 기준 수정", "루브릭 변경"],
+        "examples": [
+            "quiz_abc123 서술형 평가 방식을 논리 중심 채점으로 바꿔줘",
+            "quiz_abc123 서술형 채점 기준과 배점을 수정해줘",
+        ],
+        "schema": {
+            "quiz_id": "string",
+            "grading_mode": "string",
+            "rubric": "list[string] | null",
+            "grading_instruction": "string | null",
+            "max_score": "integer",
+            "strictness": "string | null",
+            "topic": "string | null",
+        },
+    },
+
+
 ]
 
 VALID_QUIZ_TOOLS = {item["tool"] for item in QUIZ_TOOL_REGISTRY} | {"none"}
@@ -598,10 +780,6 @@ def route_quiz_tool(
     )
 
     user_payload = clean_text
-    if ctx.get("channel_id") and not clean_str_arg(merged.get("channel_id")):
-        merged["channel_id"] = str(ctx["channel_id"]).strip()
-    if isinstance(ctx.get("data_dict"), dict) and not merged.get("data_dict"):
-        merged["data_dict"] = ctx["data_dict"]
     if ctx:
         user_payload = (
             f"요청: {clean_text}\n"
@@ -633,4 +811,13 @@ def route_quiz_tool(
         merged.setdefault("is_essay", meta["is_essay"])
     if not clean_str_arg(merged.get("user_text")):
         merged["user_text"] = clean_text
+
+    # ✅ merged가 생성된 이후에 컨텍스트 기본값 주입
+    if ctx.get("quiz_id") and not clean_str_arg(merged.get("quiz_id")):
+          merged["quiz_id"] = str(ctx["quiz_id"]).strip()
+    if ctx.get("channel_id") and not clean_str_arg(merged.get("channel_id")):
+        merged["channel_id"] = str(ctx["channel_id"]).strip()
+    if isinstance(ctx.get("data_dict"), dict) and not merged.get("data_dict"):
+        merged["data_dict"] = ctx["data_dict"]
+
     return merged

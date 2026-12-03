@@ -19,7 +19,11 @@ from QUIZ.rag.hybrid_rag_store import (
 )
 from QUIZ.storage.quiz_json_dbms import QuizProjectDBMS
 from QUIZ.types import load_all_quiz_types
-
+from datetime import datetime, timezone
+import uuid
+from QUIZ.engine.engine_essay import grade_essay_submission
+from QUIZ.storage.quiz_grader import grade_quiz_submission, review_quiz_rebuttal ,_extract_json
+from QUIZ.storage.quiz_postprocess import extract_urls_from_record
 core_mcp = MCPServer("quiz-core-mcp")
 
 
@@ -115,81 +119,6 @@ def _embed_texts_for_delete_match(texts: List[str]) -> Optional[List[List[float]
         return [[float(x) for x in row] for row in encoded]
     except Exception:
         return None
-
-def _normalize_dict_sources(
-    data_dict: Optional[Dict[str, Any]] = None,
-    documents: Optional[Any] = None,
-    json_payload: Any = None,
-) -> Tuple[List[Dict[str, Any]], Any]:
-    """여러 데이터를 담은 dict(또는 dict 리스트)를 문서 리스트와 정제된 payload로 변환합니다."""
-    normalized_docs: List[Dict[str, Any]] = []
-
-    def _append_from_mapping(mapping: Dict[str, Any], prefix: str = "dict") -> None:
-        # {"items": [...]} 또는 {"documents": [...]} 형태 처리
-        for container_key in ("items", "documents", "data", "sources"):
-            inner = mapping.get(container_key)
-            if isinstance(inner, list) and len(mapping) == 1:
-                for idx, item in enumerate(inner):
-                    if isinstance(item, dict):
-                        copied = dict(item)
-                        copied.setdefault("id", f"{container_key}_{idx}")
-                        copied.setdefault("title", copied.get("title") or f"{container_key}_{idx + 1}")
-                        normalized_docs.append(copied)
-                    elif item is not None:
-                        normalized_docs.append({
-                            "id": f"{container_key}_{idx}",
-                            "title": f"{container_key}_{idx + 1}",
-                            "content": str(item),
-                        })
-                return
-
-        # {"항목1": {...}, "항목2": "텍스트"} 형태 처리
-        for idx, (k, v) in enumerate(mapping.items()):
-            key_str = str(k or f"{prefix}_{idx + 1}")
-            if isinstance(v, dict):
-                copied = dict(v)
-                copied.setdefault("id", key_str)
-                copied.setdefault("title", copied.get("title") or key_str)
-                if "content" not in copied and "text" not in copied and "summary" not in copied:
-                    copied["content"] = json.dumps(v, ensure_ascii=False, default=str)
-                normalized_docs.append(copied)
-            elif isinstance(v, list):
-                normalized_docs.append({
-                    "id": key_str,
-                    "title": key_str,
-                    "content": "\n".join(
-                        json.dumps(x, ensure_ascii=False, default=str) if isinstance(x, dict) else str(x)
-                        for x in v
-                        if x is not None
-                    ),
-                })
-            elif v is not None:
-                normalized_docs.append({
-                    "id": key_str,
-                    "title": key_str,
-                    "content": str(v),
-                })
-
-    if isinstance(data_dict, dict) and data_dict:
-        _append_from_mapping(data_dict, prefix="custom")
-
-    doc_list: List[Dict[str, Any]] = list(normalized_docs)
-    if isinstance(documents, dict):
-        _append_from_mapping(documents, prefix="doc")
-    elif isinstance(documents, list):
-        for idx, doc in enumerate(documents):
-            if isinstance(doc, dict):
-                copied = dict(doc)
-                copied.setdefault("id", f"doc_{idx}")
-                doc_list.append(copied)
-
-    merged_payload: Any = json_payload
-    if data_dict and json_payload is None:
-        merged_payload = data_dict
-    elif data_dict and isinstance(json_payload, dict):
-        merged_payload = {**json_payload, **data_dict}
-
-    return doc_list, merged_payload
 
 def _cosine_similarity_for_delete(vec_a: List[float], vec_b: List[float]) -> float:
     if not vec_a or not vec_b or len(vec_a) != len(vec_b):
@@ -1160,6 +1089,709 @@ def generate_template_ox_quiz(
         llm_rule=llm_rule,
         custom_rubric=custom_rubric,
     )
+
+
+
+
+
+def _load_quiz_or_error(
+    quiz_id: str,
+    topic: Optional[str] = None,
+) -> tuple[Optional[QuizProjectDBMS], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    qid = str(quiz_id or "").strip()
+    if not qid:
+        return None, None, {"ok": False, "error": "quiz_id가 비어 있습니다."}
+
+    dbms = get_core_dbms()
+    records = dbms.select_quizzes(topic=topic) if topic else dbms.select_quizzes()
+    for rec in records or []:
+        if isinstance(rec, dict) and str(rec.get("quiz_id") or "").strip() == qid:
+            return dbms, dict(rec), None
+    return dbms, None, {"ok": False, "error": f"quiz_id='{qid}'에 해당하는 퀴즈를 찾을 수 없습니다."}
+
+
+def _save_updated_quiz_record(
+    dbms: QuizProjectDBMS,
+    rec: Dict[str, Any],
+    fallback_topic: Optional[str] = None,
+) -> str:
+    target_topic = str(rec.get("topic") or fallback_topic or "general").strip() or "general"
+    rec["topic"] = target_topic
+    return dbms.save_quiz(topic=target_topic, quiz_record=rec)
+
+
+@core_mcp.tool()
+def rewrite_quiz_by_id(
+    quiz_id: str,
+    instruction: str,
+    topic: Optional[str] = None,
+    target_format: Optional[str] = None,
+    question_type: Optional[str] = None,
+    num_choices: Optional[int] = None,
+    num_correct: Optional[int] = None,
+    custom_rubric: Optional[List[str]] = None,
+    storage_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    """quiz_id로 지정된 한 문제를 요청 지시에 따라 재작성하고 저장합니다."""
+    dbms, source_quiz, err = _load_quiz_or_error(quiz_id=quiz_id, topic=topic)
+    if err or source_quiz is None or dbms is None:
+        return err or {"ok": False, "error": "퀴즈를 불러올 수 없습니다."}
+
+    mode = normalize_storage_mode(storage_mode or source_quiz.get("storage_mode") or "sqlite")
+    resolved_format = target_format or question_type
+
+    regen_res = regenerate_quiz_from_record(
+        source_quiz=source_quiz,
+        user_text=instruction,
+        llm_call_fn=_default_llm_call,
+        dbms=dbms,
+        target_format=resolved_format,
+        num_choices=num_choices,
+        num_correct=num_correct,
+        storage_mode=mode,
+    )
+    updated_rec = dict((regen_res or {}).get("quiz_record") or {})
+    if updated_rec:
+        if custom_rubric:
+            updated_rec["rubric"] = list(custom_rubric)
+        updated_rec["rewritten_from_quiz_id"] = str(quiz_id).strip()
+        updated_rec["rewrite_instruction"] = instruction
+        saved_path = _save_updated_quiz_record(dbms, updated_rec, fallback_topic=topic or source_quiz.get("topic"))
+        regen_res["quiz_record"] = updated_rec
+        regen_res["saved_path"] = saved_path
+
+    return {
+        "ok": True,
+        "source_quiz_id": str(quiz_id).strip(),
+        "new_quiz_id": updated_rec.get("quiz_id"),
+        "result": regen_res,
+    }
+
+
+def _quiz_submission_file_path(dbms: QuizProjectDBMS, quiz_id: str) -> str:
+    """각 quiz_id별 제출 메시지 전용 JSON 파일 경로를 반환합니다."""
+    safe_qid = re.sub(r'[\\/*?:"<>|]+', "_", str(quiz_id or "").strip()) or "unknown_quiz"
+    sub_dir = os.path.join(dbms.base_dir, "submissions")
+    os.makedirs(sub_dir, exist_ok=True)
+    return os.path.join(sub_dir, f"{safe_qid}.json")
+
+
+def _read_quiz_submissions_doc(dbms: QuizProjectDBMS, quiz_id: str) -> Dict[str, Any]:
+    fp = _quiz_submission_file_path(dbms, quiz_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if os.path.exists(fp):
+        try:
+            data = dbms._read_json(fp)
+            if isinstance(data, dict):
+                data.setdefault("quiz_id", str(quiz_id).strip())
+                data.setdefault("grading_mode", "auto")
+                data.setdefault("messages", [])
+                return data
+        except Exception:
+            pass
+    return {
+        "schema_version": "1.0",
+        "quiz_id": str(quiz_id).strip(),
+        "grading_mode": "auto",
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "messages": [],
+    }
+
+
+def _write_quiz_submissions_doc(dbms: QuizProjectDBMS, quiz_id: str, doc: Dict[str, Any]) -> str:
+    fp = _quiz_submission_file_path(dbms, quiz_id)
+    doc["quiz_id"] = str(quiz_id).strip()
+    doc["updated_at"] = datetime.now(timezone.utc).isoformat()
+    dbms._atomic_write(fp, doc)
+    return fp
+
+
+def _grade_single_answer_against_record(
+    *,
+    dbms: QuizProjectDBMS,
+    rec: Dict[str, Any],
+    user_id: str,
+    user_answer: str,
+    selected_indices: Optional[List[int]] = None,
+    persist_evaluation: bool = True,
+) -> Dict[str, Any]:
+    q_list = rec.get("questions") or []
+    first_q = q_list[0] if q_list and isinstance(q_list[0], dict) else {}
+    choices = first_q.get("choices") or []
+    is_mc = bool(choices) and not bool(rec.get("is_essay"))
+    grading_policy = rec.get("grading_policy") or {}
+
+    if is_mc:
+        return grade_quiz_submission(
+            quiz_record=rec,
+            user_answer=user_answer,
+            user_id=user_id,
+            llm_call_fn=_default_llm_call,
+            selected_indices=selected_indices or None,
+            dbms=dbms if persist_evaluation else None,
+        )
+
+    graded = grade_essay_submission(
+        quiz_record=rec,
+        user_answer=user_answer,
+        llm_call_fn=_default_llm_call,
+    )
+    if grading_policy:
+        graded["applied_grading_policy"] = grading_policy
+    return {
+        "status": "ok",
+        "mode": "essay",
+        "user_id": user_id,
+        "evaluation": graded,
+    }
+
+
+@core_mcp.tool()
+def feedback_quiz_by_id(
+    quiz_id: str,
+    focus: Optional[str] = None,
+    rebuttal_text: Optional[str] = None,
+    user_id: str = "learner",
+    topic: Optional[str] = None,
+    persist_to_record: bool = True,
+) -> Dict[str, Any]:
+    """quiz_id 문제에 대한 피드백을 제공하며, 사용자의 반박이 있으면 근거 기반으로 논리적으로 반박합니다."""
+    dbms, rec, err = _load_quiz_or_error(quiz_id=quiz_id, topic=topic)
+    if err or rec is None or dbms is None:
+        return err or {"ok": False, "error": "퀴즈를 불러올 수 없습니다."}
+
+    argument_text = str(rebuttal_text or focus or "").strip()
+    rebuttal_result: Optional[Dict[str, Any]] = None
+    if argument_text:
+        rebuttal_result = review_quiz_rebuttal(
+            quiz_record=rec,
+            user_message=argument_text,
+            user_id=user_id,
+            llm_call_fn=_default_llm_call,
+            dbms=dbms if persist_to_record else None,
+        )
+
+    q_list = rec.get("questions") or []
+    first_q = q_list[0] if q_list and isinstance(q_list[0], dict) else {}
+    evidence = {
+        "quiz_id": rec.get("quiz_id"),
+        "title": rec.get("title"),
+        "passage": rec.get("passage") or "",
+        "question": first_q,
+        "rubric": rec.get("rubric") or [],
+        "source_excerpts": rec.get("source_excerpts") or [],
+        "source_urls": extract_urls_from_record(rec),
+    }
+
+    prompt = (
+        "당신은 엄밀한 논증 검증관이자 출제 피드백 전문가입니다. 반드시 한국어 JSON만 출력하세요.\n"
+        "제공된 문제 근거만 사실로 인정하고, 사용자의 반박/의견이 있다면 감정이나 추측 없이 "
+        "근거 대조 → 논리적 반박(또는 반박 타당성 검토) → 결론 순으로 논리적으로 반박하세요.\n"
+        "사용자가 지문에 없는 전제를 가져오거나 범위를 과도하게 확장한 경우 그 논리적 비약을 명확히 지적하세요.\n\n"
+        f"[사용자 반박/요청]\n{argument_text or '전반적 문항 피드백'}\n\n"
+        f"[문제 근거]\n{json.dumps(evidence, ensure_ascii=False, default=str)[:3600]}\n\n"
+        "출력 JSON 형식:\n"
+        "{\n"
+        '  "rebuttal_verdict": "반박 기각(기존 출제 타당) | 부분 수용 | 반박 타당",\n'
+        '  "logical_rebuttal": "근거 대조 및 논리적 반박 본문",\n'
+        '  "summary": "핵심 요약",\n'
+        '  "feedback_points": ["구체적 피드백"],\n'
+        '  "study_tip": "학습 가이드"\n'
+        "}"
+    )
+    raw = _default_llm_call(prompt, 1800) or ""
+    parsed = _extract_json(raw) or {
+        "rebuttal_verdict": "반박 검토 완료",
+        "logical_rebuttal": (rebuttal_result or {}).get("raw_reply") or raw.strip(),
+        "summary": raw.strip()[:200],
+        "feedback_points": [raw.strip()],
+    }
+
+    entry = {
+        "feedback_id": f"fb_{uuid.uuid4().hex[:8]}",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "user_id": user_id,
+        "rebuttal_text": argument_text,
+        "feedback": parsed,
+    }
+    if persist_to_record:
+        fb_list = list(rec.get("item_feedbacks") or [])
+        fb_list.append(entry)
+        rec["item_feedbacks"] = fb_list[-30:]
+        _save_updated_quiz_record(dbms, rec, fallback_topic=topic or rec.get("topic"))
+
+    return {
+        "ok": True,
+        "quiz_id": str(quiz_id).strip(),
+        "question_stem": first_q.get("stem", ""),
+        "rebuttal_review": rebuttal_result,
+        "feedback": parsed,
+        "saved": persist_to_record,
+    }
+
+
+@core_mcp.tool()
+def set_quiz_grading_mode_by_id(
+    quiz_id: str,
+    grading_mode: str = "auto",
+    topic: Optional[str] = None,
+) -> Dict[str, Any]:
+    """quiz_id 문제의 채점 모드를 'auto'(즉시 채점) 또는 'batch'(한꺼번에 채점)로 설정합니다."""
+    mode = str(grading_mode or "auto").strip().lower()
+    if mode not in ("auto", "batch"):
+        return {"ok": False, "error": "grading_mode는 'auto' 또는 'batch'여야 합니다."}
+
+    dbms, rec, err = _load_quiz_or_error(quiz_id=quiz_id, topic=topic)
+    if err or rec is None or dbms is None:
+        return err or {"ok": False, "error": "퀴즈를 불러올 수 없습니다."}
+
+    sub_doc = _read_quiz_submissions_doc(dbms, str(quiz_id).strip())
+    sub_doc["grading_mode"] = mode
+    sub_file = _write_quiz_submissions_doc(dbms, str(quiz_id).strip(), sub_doc)
+
+    rec["submission_grading_mode"] = mode
+    _save_updated_quiz_record(dbms, rec, fallback_topic=topic or rec.get("topic"))
+
+    pending_cnt = sum(1 for m in (sub_doc.get("messages") or []) if not m.get("graded"))
+    return {
+        "ok": True,
+        "quiz_id": str(quiz_id).strip(),
+        "grading_mode": mode,
+        "pending_ungraded_count": pending_cnt,
+        "submissions_file": sub_file,
+    }
+
+
+@core_mcp.tool()
+def submit_quiz_answer_message_by_id(
+    quiz_id: str,
+    user_id: str,
+    user_answer: str = "",
+    selected_indices: Optional[List[int]] = None,
+    message_text: Optional[str] = None,
+    grading_mode: Optional[str] = None,
+    channel_id: Optional[str] = None,
+    thread_ts: Optional[str] = None,
+    message_ts: Optional[str] = None,
+    topic: Optional[str] = None,
+) -> Dict[str, Any]:
+    """각 quiz_id 전용 JSON 파일에 제출 메시지를 저장하고, 'auto' 모드면 즉시 채점하며 'batch' 모드면 미채점으로 누적합니다."""
+    dbms, rec, err = _load_quiz_or_error(quiz_id=quiz_id, topic=topic)
+    if err or rec is None or dbms is None:
+        return err or {"ok": False, "error": "퀴즈를 불러올 수 없습니다."}
+
+    qid = str(quiz_id).strip()
+    sub_doc = _read_quiz_submissions_doc(dbms, qid)
+    effective_mode = str(grading_mode or sub_doc.get("grading_mode") or rec.get("submission_grading_mode") or "auto").strip().lower()
+    if effective_mode not in ("auto", "batch"):
+        effective_mode = "auto"
+    sub_doc["grading_mode"] = effective_mode
+
+    ans_clean = str(user_answer or "").strip()
+    msg_clean = str(message_text if message_text is not None else ans_clean).strip()
+    sel_clean = [int(x) for x in (selected_indices or []) if str(x).isdigit()]
+
+    msg_entry: Dict[str, Any] = {
+        "message_id": f"msg_{uuid.uuid4().hex[:8]}",
+        "quiz_id": qid,
+        "user_id": str(user_id or "anonymous").strip(),
+        "user_answer": ans_clean,
+        "selected_indices": sel_clean,
+        "message_text": msg_clean,
+        "channel_id": channel_id or "",
+        "thread_ts": thread_ts or "",
+        "message_ts": message_ts or "",
+        "submitted_at": datetime.now(timezone.utc).isoformat(),
+        "graded": False,
+        "evaluation": None,
+    }
+
+    immediate_eval: Optional[Dict[str, Any]] = None
+    if effective_mode == "auto" and (ans_clean or sel_clean):
+        immediate_eval = _grade_single_answer_against_record(
+            dbms=dbms,
+            rec=rec,
+            user_id=msg_entry["user_id"],
+            user_answer=ans_clean or msg_clean,
+            selected_indices=sel_clean or None,
+            persist_evaluation=True,
+        )
+        msg_entry["graded"] = True
+        msg_entry["graded_at"] = datetime.now(timezone.utc).isoformat()
+        msg_entry["evaluation"] = immediate_eval
+
+    messages = list(sub_doc.get("messages") or [])
+    messages.append(msg_entry)
+    sub_doc["messages"] = messages
+    sub_file = _write_quiz_submissions_doc(dbms, qid, sub_doc)
+
+    # 메인 퀴즈 레코드에도 제출 메시지 이력 동기화
+    rec_subs = list(rec.get("submissions") or [])
+    rec_subs.append({
+        "submission_id": msg_entry["message_id"],
+        "quiz_id": qid,
+        "user_id": msg_entry["user_id"],
+        "user_answer": ans_clean,
+        "selected_indices": sel_clean,
+        "message_text": msg_clean,
+        "submitted_at": msg_entry["submitted_at"],
+        "graded": msg_entry["graded"],
+    })
+    rec["submissions"] = rec_subs[-200:]
+    _save_updated_quiz_record(dbms, rec, fallback_topic=topic or rec.get("topic"))
+
+    pending_cnt = sum(1 for m in messages if not m.get("graded"))
+    return {
+        "ok": True,
+        "quiz_id": qid,
+        "grading_mode": effective_mode,
+        "graded_immediately": bool(immediate_eval),
+        "pending_ungraded_count": pending_cnt,
+        "message_entry": msg_entry,
+        "evaluation": immediate_eval,
+        "submissions_file": sub_file,
+    }
+
+
+@core_mcp.tool()
+def grade_pending_submissions_by_id(
+    quiz_id: str,
+    include_already_graded: bool = False,
+    topic: Optional[str] = None,
+) -> Dict[str, Any]:
+    """채점 요청 시 quiz_id 전용 제출 JSON 파일에서 채점 이전의 답안 메시지들을 한꺼번에 모두 채점합니다."""
+    dbms, rec, err = _load_quiz_or_error(quiz_id=quiz_id, topic=topic)
+    if err or rec is None or dbms is None:
+        return err or {"ok": False, "error": "퀴즈를 불러올 수 없습니다."}
+
+    qid = str(quiz_id).strip()
+    sub_doc = _read_quiz_submissions_doc(dbms, qid)
+    messages = list(sub_doc.get("messages") or [])
+
+    targets = [
+        m for m in messages
+        if isinstance(m, dict) and (include_already_graded or not bool(m.get("graded")))
+    ]
+    if not targets:
+        return {
+            "ok": True,
+            "quiz_id": qid,
+            "graded_count": 0,
+            "results": [],
+            "message": "채점할 미채점 답안 메시지가 없습니다.",
+            "submissions_file": _quiz_submission_file_path(dbms, qid),
+        }
+
+    graded_results: List[Dict[str, Any]] = []
+    numeric_scores: List[float] = []
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for m in targets:
+        ans_text = str(m.get("user_answer") or m.get("message_text") or "").strip()
+        sel_idx = list(m.get("selected_indices") or [])
+        uid = str(m.get("user_id") or "learner")
+
+        ev_res = _grade_single_answer_against_record(
+            dbms=dbms,
+            rec=rec,
+            user_id=uid,
+            user_answer=ans_text,
+            selected_indices=sel_idx or None,
+            persist_evaluation=True,
+        )
+        m["graded"] = True
+        m["graded_at"] = now_iso
+        m["evaluation"] = ev_res
+
+        graded_results.append({
+            "message_id": m.get("message_id"),
+            "user_id": uid,
+            "user_answer": ans_text,
+            "evaluation": ev_res,
+        })
+
+        inner_ev = ev_res.get("evaluation") if isinstance(ev_res, dict) else {}
+        if isinstance(inner_ev, dict) and isinstance(inner_ev.get("score"), (int, float)):
+            numeric_scores.append(float(inner_ev["score"]))
+
+    sub_doc["messages"] = messages
+    sub_file = _write_quiz_submissions_doc(dbms, qid, sub_doc)
+
+    avg_score = round(sum(numeric_scores) / len(numeric_scores), 2) if numeric_scores else None
+    return {
+        "ok": True,
+        "quiz_id": qid,
+        "graded_count": len(graded_results),
+        "average_score": avg_score,
+        "results": graded_results,
+        "submissions_file": sub_file,
+    }
+
+@core_mcp.tool()
+def critique_quiz_by_id(
+    quiz_id: str,
+    critique_angle: Optional[str] = None,
+    user_id: str = "mcp_user",
+    topic: Optional[str] = None,
+    persist_to_record: bool = True,
+) -> Dict[str, Any]:
+    """quiz_id로 지정된 한 문제의 논리·근거·선지·정답 타당성을 비평합니다."""
+    dbms, rec, err = _load_quiz_or_error(quiz_id=quiz_id, topic=topic)
+    if err or rec is None or dbms is None:
+        return err or {"ok": False, "error": "퀴즈를 불러올 수 없습니다."}
+
+    msg = critique_angle or "이 문제의 지문, 문항, 선택지/정답, 해설, 채점 기준에 논리적 오류나 비약이 없는지 엄격하게 비평해 주세요."
+    critique_res = review_quiz_rebuttal(
+        quiz_record=rec,
+        user_message=msg,
+        user_id=user_id,
+        llm_call_fn=_default_llm_call,
+        dbms=dbms if persist_to_record else None,
+    )
+    return {
+        "ok": True,
+        "quiz_id": str(quiz_id).strip(),
+        "critique": critique_res,
+    }
+
+
+@core_mcp.tool()
+def record_submitted_quiz_message(
+    quiz_id: str,
+    user_id: str,
+    user_answer: str = "",
+    selected_indices: Optional[List[int]] = None,
+    message_text: Optional[str] = None,
+    channel_id: Optional[str] = None,
+    thread_ts: Optional[str] = None,
+    submission_id: Optional[str] = None,
+    topic: Optional[str] = None,
+) -> Dict[str, Any]:
+    """quiz_id 문제에 대해 제출된 답안지 및 원문 메시지를 레코드에 저장합니다."""
+    dbms, rec, err = _load_quiz_or_error(quiz_id=quiz_id, topic=topic)
+    if err or rec is None or dbms is None:
+        return err or {"ok": False, "error": "퀴즈를 불러올 수 없습니다."}
+
+    sub_id = str(submission_id or f"sub_{uuid.uuid4().hex[:8]}").strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    submission_entry = {
+        "submission_id": sub_id,
+        "quiz_id": str(quiz_id).strip(),
+        "user_id": str(user_id or "anonymous").strip(),
+        "user_answer": str(user_answer or "").strip(),
+        "selected_indices": list(selected_indices or []),
+        "message_text": str(message_text if message_text is not None else user_answer or "").strip(),
+        "channel_id": channel_id or "",
+        "thread_ts": thread_ts or "",
+        "submitted_at": now_iso,
+    }
+
+    submissions = list(rec.get("submissions") or [])
+    existing_idx = next(
+        (i for i, item in enumerate(submissions) if isinstance(item, dict) and item.get("submission_id") == sub_id),
+        None,
+    )
+    if existing_idx is not None:
+        submissions[existing_idx] = submission_entry
+    else:
+        submissions.append(submission_entry)
+
+    rec["submissions"] = submissions
+    saved_path = _save_updated_quiz_record(dbms, rec, fallback_topic=topic or rec.get("topic"))
+
+    return {
+        "ok": True,
+        "quiz_id": str(quiz_id).strip(),
+        "submission_id": sub_id,
+        "total_submissions": len(submissions),
+        "submission": submission_entry,
+        "saved_path": saved_path,
+    }
+
+
+@core_mcp.tool()
+def evaluate_submitted_answer_by_id(
+    quiz_id: str,
+    user_id: str = "learner",
+    user_answer: Optional[str] = None,
+    selected_indices: Optional[List[int]] = None,
+    submission_id: Optional[str] = None,
+    topic: Optional[str] = None,
+    persist_evaluation: bool = True,
+) -> Dict[str, Any]:
+    """quiz_id 문제에 제출된 답안지 1건을 평가합니다(직접 답안 입력 또는 저장된 제출 건 조회)."""
+    dbms, rec, err = _load_quiz_or_error(quiz_id=quiz_id, topic=topic)
+    if err or rec is None or dbms is None:
+        return err or {"ok": False, "error": "퀴즈를 불러올 수 없습니다."}
+
+    submissions = [s for s in (rec.get("submissions") or []) if isinstance(s, dict)]
+    target_sub: Optional[Dict[str, Any]] = None
+    if submission_id:
+        target_sub = next((s for s in submissions if s.get("submission_id") == submission_id), None)
+    elif user_answer is None and selected_indices is None and submissions:
+        matched_by_user = [s for s in submissions if s.get("user_id") == user_id]
+        target_sub = matched_by_user[-1] if matched_by_user else submissions[-1]
+
+    ans_text = str(
+        user_answer
+        if user_answer is not None
+        else ((target_sub or {}).get("user_answer") or (target_sub or {}).get("message_text") or "")
+    ).strip()
+    sel_idx = (
+        list(selected_indices)
+        if selected_indices is not None
+        else list((target_sub or {}).get("selected_indices") or [])
+    )
+    effective_user_id = str((target_sub or {}).get("user_id") or user_id or "learner").strip()
+
+    if not ans_text and not sel_idx:
+        return {"ok": False, "error": f"quiz_id='{quiz_id}'에 평가할 제출 답안이 없습니다."}
+
+    grading_policy = rec.get("grading_policy") or {}
+    q_list = rec.get("questions") or []
+    first_q = q_list[0] if q_list and isinstance(q_list[0], dict) else {}
+    choices = first_q.get("choices") or []
+    is_mc = bool(choices) and not bool(rec.get("is_essay"))
+
+    if is_mc:
+        eval_result = grade_quiz_submission(
+            quiz_record=rec,
+            user_answer=ans_text,
+            user_id=effective_user_id,
+            llm_call_fn=_default_llm_call,
+            selected_indices=sel_idx or None,
+            dbms=dbms if persist_evaluation else None,
+        )
+    else:
+        graded = grade_essay_submission(
+            quiz_record=rec,
+            user_answer=ans_text,
+            llm_call_fn=_default_llm_call,
+        )
+        if grading_policy:
+            graded["applied_grading_policy"] = grading_policy
+        eval_result = {
+            "status": "ok",
+            "mode": "essay",
+            "user_id": effective_user_id,
+            "evaluation": graded,
+        }
+
+    if persist_evaluation:
+        eval_log = {
+            "eval_id": f"eval_{uuid.uuid4().hex[:8]}",
+            "submission_id": (target_sub or {}).get("submission_id"),
+            "user_id": effective_user_id,
+            "evaluated_at": datetime.now(timezone.utc).isoformat(),
+            "result": eval_result,
+        }
+        evals = list(rec.get("evaluations") or [])
+        evals.append(eval_log)
+        rec["evaluations"] = evals[-50:]
+        _save_updated_quiz_record(dbms, rec, fallback_topic=topic or rec.get("topic"))
+
+    return {
+        "ok": True,
+        "quiz_id": str(quiz_id).strip(),
+        "user_id": effective_user_id,
+        "result": eval_result,
+    }
+
+
+@core_mcp.tool()
+def evaluate_all_submissions_by_id(
+    quiz_id: str,
+    topic: Optional[str] = None,
+    persist_evaluations: bool = True,
+) -> Dict[str, Any]:
+    """quiz_id 문제에 한꺼번에 누적된 제출 답안지들을 일괄 평가합니다."""
+    dbms, rec, err = _load_quiz_or_error(quiz_id=quiz_id, topic=topic)
+    if err or rec is None or dbms is None:
+        return err or {"ok": False, "error": "퀴즈를 불러올 수 없습니다."}
+
+    submissions = [s for s in (rec.get("submissions") or []) if isinstance(s, dict)]
+    if not submissions:
+        return {
+            "ok": True,
+            "quiz_id": str(quiz_id).strip(),
+            "count": 0,
+            "results": [],
+            "message": "평가할 제출 답안지가 없습니다.",
+        }
+
+    batch_results: List[Dict[str, Any]] = []
+    numeric_scores: List[float] = []
+
+    for sub in submissions:
+        sub_id = sub.get("submission_id")
+        single = evaluate_submitted_answer_by_id(
+            quiz_id=str(quiz_id).strip(),
+            user_id=str(sub.get("user_id") or "learner"),
+            user_answer=str(sub.get("user_answer") or sub.get("message_text") or ""),
+            selected_indices=list(sub.get("selected_indices") or []) or None,
+            submission_id=sub_id,
+            topic=topic or rec.get("topic"),
+            persist_evaluation=persist_evaluations,
+        )
+        batch_results.append({
+            "submission_id": sub_id,
+            "user_id": sub.get("user_id"),
+            "evaluation": single.get("result"),
+        })
+        ev = ((single.get("result") or {}).get("evaluation") or {})
+        if isinstance(ev, dict) and isinstance(ev.get("score"), (int, float)):
+            numeric_scores.append(float(ev["score"]))
+
+    avg_score = round(sum(numeric_scores) / len(numeric_scores), 2) if numeric_scores else None
+    return {
+        "ok": True,
+        "quiz_id": str(quiz_id).strip(),
+        "count": len(batch_results),
+        "average_score": avg_score,
+        "results": batch_results,
+    }
+
+
+@core_mcp.tool()
+def update_essay_grading_mode_by_id(
+    quiz_id: str,
+    grading_mode: str,
+    rubric: Optional[List[str]] = None,
+    grading_instruction: Optional[str] = None,
+    max_score: int = 100,
+    strictness: Optional[str] = None,
+    topic: Optional[str] = None,
+) -> Dict[str, Any]:
+    """quiz_id 서술형 문제의 채점·평가 방식(루브릭/평가기준/채점지침/배점)을 요청대로 변경합니다."""
+    dbms, rec, err = _load_quiz_or_error(quiz_id=quiz_id, topic=topic)
+    if err or rec is None or dbms is None:
+        return err or {"ok": False, "error": "퀴즈를 불러올 수 없습니다."}
+
+    updated_rubric = list(rubric) if rubric is not None else list(rec.get("rubric") or [])
+    policy = {
+        "grading_mode": str(grading_mode or "rubric").strip(),
+        "grading_instruction": str(grading_instruction or "").strip(),
+        "max_score": int(max_score),
+        "strictness": str(strictness or "standard").strip(),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    rec["is_essay"] = True
+    rec["grading_policy"] = policy
+    if updated_rubric:
+        rec["rubric"] = updated_rubric
+    if grading_instruction:
+        rec["llm_rule"] = grading_instruction
+
+    saved_path = _save_updated_quiz_record(dbms, rec, fallback_topic=topic or rec.get("topic"))
+    return {
+        "ok": True,
+        "quiz_id": str(quiz_id).strip(),
+        "grading_policy": policy,
+        "rubric": rec.get("rubric") or [],
+        "saved_path": saved_path,
+    }
 
 
 if __name__ == "__main__":

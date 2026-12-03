@@ -66,12 +66,12 @@ def _infer_type_with_llm(
     if requested_type and requested_type in available:
         return requested_type
 
-    if wants_multiple_choice(user_text):
+    if wants_multiple_choice(user_text, llm_call_fn=llm_call_fn):
         return pick_mc_type_name(available, requested_type)
 
     if wants_essay(user_text):
         return pick_essay_type_name(available, requested_type)
-
+    
     catalog = [
         {
             "name": k,
@@ -159,7 +159,7 @@ def generate_and_save_quiz_with_graph(
         state: QuizGenState, spec: Dict[str, Any]
     ) -> Tuple[bool, bool]:
         plan = state.get("design_plan") or {}
-        if wants_multiple_choice(state["user_text"]):
+        if wants_multiple_choice(state["user_text"], llm_call_fn=llm_call_fn):
             return False, True
         if wants_essay(state["user_text"]):
             return True, False
@@ -407,7 +407,7 @@ def generate_and_save_quiz_with_graph(
         q_type = state.get("question_type") or resolved_type
         spec = get_quiz_type_spec(q_type)
 
-        if wants_multiple_choice(state["user_text"]):
+        if wants_multiple_choice(state["user_text"], llm_call_fn=llm_call_fn):
             is_essay = False
         elif wants_essay(state["user_text"]):
             is_essay = True
@@ -960,7 +960,9 @@ def generate_and_save_quiz_with_graph(
         },
     )
 
-    quiz_record = dict(final_state["draft_quiz"])
+    quiz_record = dict(final_state.get("draft_quiz") or {})
+    if not quiz_record.get("quiz_id"):
+        quiz_record["quiz_id"] = f"quiz_{uuid.uuid4().hex[:10]}"
     resolved_topic = _prettify_topic_from_title(
         current_topic=quiz_record.get("topic") or final_state.get("keyword"),
         title=quiz_record.get("title"),

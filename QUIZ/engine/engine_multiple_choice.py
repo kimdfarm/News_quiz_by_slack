@@ -17,12 +17,37 @@ from QUIZ.engine.engine_common import (
 from QUIZ.types import get_quiz_type_spec
 
 
-def wants_multiple_choice(user_text: str) -> bool:
-    t = (user_text or "").strip()
-    if any(k in t for k in MC_KEYWORDS) and "서술형" not in t and "주관식" not in t and "논술형" not in t:
-        return True
-    if re.search(r"[2-9]|10\s*지선다", t):
-        return True
+def wants_multiple_choice(
+    user_text: str,
+    llm_call_fn: Optional[Callable[[str, int], Optional[str]]] = None,
+) -> bool:
+    """사용자 요청이 객관식(선지 선택형) 퀴즈를 원하는지 LLM으로 판단합니다."""
+    text = (user_text or "").strip()
+    if not text or not callable(llm_call_fn):
+        return False
+
+    prompt = (
+        "당신은 퀴즈 요청의 출제 형식을 판별하는 분류기입니다.\n"
+        "사용자 요청을 읽고 객관식(선지 선택형/지선다형) 문제를 원하는지 판단해 "
+        "JSON 객체 1개만 출력하세요.\n"
+        "- 사용자가 객관식, 선지, 지선다, 다지선다, 다답형 등을 원하면 true\n"
+        "- 서술형, 논술형, 단답형, 빈칸형, OX형 등 선지 선택형 객관식이 아니거나 "
+        "명시되지 않으면 false\n\n"
+        f"사용자 요청: {text}\n\n"
+        '출력 형식: {"is_multiple_choice": true}'
+    )
+
+    try:
+        raw = llm_call_fn(prompt, 200)
+        parsed = extract_json_obj(raw or "") or {}
+        val = parsed.get("is_multiple_choice")
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in ("true", "yes", "1", "o")
+    except Exception:
+        pass
+
     return False
 
 MAX_MULTI_CHOICES = 10

@@ -430,6 +430,7 @@ def build_multi_perspective_and_finalize(
     first_q.setdefault("explanation", "제시된 자료의 관점별 입장과 한계를 대조해 도출했습니다.")
 
     rec["questions"] = [first_q]
+    rec["quiz_id"] = rec.get("quiz_id") or f"quiz_{uuid.uuid4().hex[:10]}"
     rec["question_type"] = "multi_perspective"
     rec["is_essay"] = True
     rec["storage_mode"] = active_mode
