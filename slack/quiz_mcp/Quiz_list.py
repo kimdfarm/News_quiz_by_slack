@@ -44,14 +44,10 @@ def _format_quiz_radio_option(q: Dict[str, Any], index_num: int) -> Dict[str, An
         desc_text = desc_text[:72].rstrip() + "..."
 
     value_payload = json.dumps(
-        {
-            "quiz_id": qid,
-            "topic": q.get("topic"),
-            "title": title,
-            "question_type": qtype,
-        },
+        {"quiz_id": qid},
         ensure_ascii=False,
-    )[:2000]
+        separators=(",", ":"),
+    )[:150]
 
     return {
         "text": {"type": "plain_text", "text": main_text},

@@ -18,7 +18,7 @@ _MCP_DIR = os.path.join(_BASE_DIR, "mcp")
 for _p in (_BASE_DIR, _THIS_DIR, _MCP_DIR):
     if os.path.isdir(_p) and _p not in sys.path:
         sys.path.insert(0, _p)
-
+import json
 from NEWS.core.storage_backend import DEFAULT_SQLITE_PATH, get_active_storage_backend
 from NEWS.crawler.sqlite_store import init_sqlite_db
 from QUIZ.router.quiz_tool_router import VALID_QUIZ_TOOLS, route_quiz_tool
@@ -34,6 +34,7 @@ from slack.quiz_mcp.delete_ui import expire_active_delete_ui
 from slack.quiz_mcp.slack_quiz_mcp_server import (
     format_quiz_mcp_response_for_slack,
     get_mcp_quiz_tool,
+    handle_thread_quiz_id_only_request,
     invoke_mcp_quiz_tool,
     register_slack_quiz_handlers,
 )
@@ -177,13 +178,53 @@ def _try_handle_quiz_request(
         msg_text = str(formatted or "")
         msg_blocks = None
 
-    say_kwargs: Dict[str, Any] = {"text": msg_text}
+    say_kwargs: Dict[str, Any] = {"text": msg_text or "퀴즈 목록을 조회했습니다."}
     if msg_blocks:
         say_kwargs["blocks"] = msg_blocks
     if thread_ts:
         say_kwargs["thread_ts"] = thread_ts
-    say(**say_kwargs)
-    return True
+    try:
+        resp = say(**say_kwargs)
+        print(f"[SLACK_SAY_OK] tool={routed_tool} ts={resp.get('ts') if isinstance(resp, dict) else resp}", file=sys.stderr)
+    except Exception as exc:
+        print(f"[SLACK_SAY_ERR] tool={routed_tool} err={exc}", file=sys.stderr)
+        say_kwargs.pop("blocks", None)
+        say(**say_kwargs)
+    # slack_llm_bot.py (_try_handle_quiz_request 내부 say(**say_kwargs) 성공 직후)
+    posted_ts = str(
+        resp.get("ts")
+        if isinstance(resp, dict)
+        else (getattr(resp, "data", {}) or {}).get("ts") or ""
+    ).strip()
+    res_body = (payload or {}).get("result") or {}
+    rec_obj = res_body.get("quiz_record") if isinstance(res_body.get("quiz_record"), dict) else res_body
+    posted_qid = str(
+        rec_obj.get("quiz_id")
+        or res_body.get("quiz_id")
+        or _extract_quiz_id_from_payload(payload)
+        or ""
+    ).strip()
+
+    if posted_ts and posted_qid and not thread_ts:
+        try:
+            from slack.quiz_mcp.slack_quiz_mcp_server import get_core_dbms, _find_quiz_record
+
+            dbms = get_core_dbms()
+            full_rec = _find_quiz_record(dbms, quiz_id=posted_qid) or (
+                rec_obj if isinstance(rec_obj, dict) else {"quiz_id": posted_qid}
+            )
+            dbms.save_quiz(
+                topic=str(full_rec.get("topic") or "general"),
+                quiz_record=full_rec,
+                thread_ts=posted_ts,
+                channel_id=channel_id,
+            )
+        except Exception as exc:
+            print(f"[THREAD_BIND_ERR] ts={posted_ts} qid={posted_qid} err={exc}", file=sys.stderr)
+
+    
+    
+    
 
 
 @app.event("app_mention")
@@ -193,6 +234,24 @@ def handle_mention(event, say, client):
     channel_id = event.get("channel") or ""
     user_id = event.get("user") or ""
     attached_files = event.get("files") or []
+
+    if not user_text:
+        say_kwargs: Dict[str, Any] = {"text": "명령을 입력해 주세요. (`--help`로 확인)"}
+        if thread_ts:
+            say_kwargs["thread_ts"] = thread_ts
+        say(**say_kwargs)
+        return
+
+    # 스레드(thread_ts) 멘션이면 일반 도구를 실행하지 않고 quiz_id 스레드 전용 처리만 수행
+    if thread_ts:
+        _try_handle_thread_quiz_only(
+            event=event,
+            user_text=user_text,
+            channel_id=channel_id,
+            user_id=user_id,
+            client=client,
+        )
+        return
 
     if not any(k in user_text for k in ("퀴즈 목록", "저장된 퀴즈", "퀴즈 조회")):
         expire_active_quiz_list(
@@ -218,10 +277,6 @@ def handle_mention(event, say, client):
         attached_files=attached_files,
         say=say,
     ):
-        return
-
-    if not user_text:
-        say(text="명령을 입력해 주세요. (`--help`로 확인)")
         return
 
     chosen = choose_mcp_tool(user_text) or {}
@@ -277,6 +332,63 @@ def handle_mention(event, say, client):
             )
         )
 
+def _extract_quiz_id_from_payload(obj: Any) -> str:
+    if isinstance(obj, dict):
+        for key in ("quiz_id", "id"):
+            val = str(obj.get(key) or "").strip()
+            if val.startswith("quiz_"):
+                return val
+        for v in obj.values():
+            found = _extract_quiz_id_from_payload(v)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _extract_quiz_id_from_payload(item)
+            if found:
+                return found
+    return ""
+
+def _try_handle_thread_quiz_only(
+    *,
+    event: Dict[str, Any],
+    user_text: str,
+    channel_id: str,
+    user_id: str,
+    client: Any,
+) -> bool:
+    thread_ts = str(event.get("thread_ts") or "").strip()
+    if not thread_ts:
+        return False
+
+    parent_text = ""
+    resolved_qid = ""
+    if channel_id:
+        try:
+            replies = client.conversations_replies(channel=channel_id, ts=thread_ts, limit=30)
+            msgs = (replies or {}).get("messages") or []
+            chunks = []
+            for m in msgs:
+                m_ts = str(m.get("ts") or "").strip()
+                if m_ts:
+                    chunks.append(f"[ts:{m_ts}]")
+                if m.get("text"):
+                    chunks.append(str(m["text"]))
+                for b in m.get("blocks") or []:
+                    chunks.append(json.dumps(b, ensure_ascii=False))
+            parent_text = "\n".join(chunks)
+        except Exception:
+            pass
+
+    return handle_thread_quiz_id_only_request(
+        client=client,
+        user_id=user_id,
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        user_text=user_text,
+        parent_message_text=parent_text,
+        quiz_id=resolved_qid or None,
+    )
 
 @app.event("message")
 def handle_message_events(event, say, client):
@@ -288,8 +400,20 @@ def handle_message_events(event, say, client):
         return
 
     channel_id = event.get("channel") or ""
+    user_id = event.get("user") or ""
     cleaned_text = _clean_mention_text(raw_text)
     attached_files = event.get("files") or []
+
+    # 스레드 일반 메시지(멘션 없이 답글)도 quiz_id 스레드 전용 처리로 연결
+    if event.get("thread_ts") and cleaned_text:
+        if _try_handle_thread_quiz_only(
+            event=event,
+            user_text=cleaned_text,
+            channel_id=channel_id,
+            user_id=user_id,
+            client=client,
+        ):
+            return
 
     handle_news_message_event(
         raw_text=raw_text,
@@ -299,8 +423,6 @@ def handle_message_events(event, say, client):
         client=client,
         say=say,
     )
-
-
 if __name__ == "__main__":
     current_backend = get_active_storage_backend()
     if current_backend == "postgres" and os.getenv("DATABASE_URL"):

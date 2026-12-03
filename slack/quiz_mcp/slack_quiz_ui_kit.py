@@ -20,6 +20,13 @@ def extract_quiz_record(payload_or_result: Dict[str, Any]) -> Dict[str, Any]:
         return dict(res["quiz"])
     return dict(res)
 
+# slack_quiz_ui_kit.py에서 options[i]["value"] 만드는 부분을 아래 헬퍼로 감싸세요
+def _make_short_option_value(quiz_id: str, choice_idx: int, topic: str = "") -> str:
+    payload = {"qid": str(quiz_id)[:60], "i": int(choice_idx)}
+    if topic:
+        payload["t"] = str(topic)[:20]
+    val = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return val[:150]
 
 def _trim_slack_text(text: str, limit: int = 2900) -> str:
     s = (text or "").strip()

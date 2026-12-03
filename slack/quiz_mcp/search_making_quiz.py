@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, List, Optional
 from QUIZ.engine.quiz_engine_main import generate_and_save_quiz_with_graph
 from QUIZ.rag.hybrid_rag_store import normalize_storage_mode
 from QUIZ.storage.quiz_json_dbms import QuizProjectDBMS
-from slack.quiz_mcp.rss_data_select_picker_ui_2 import (
+from slack.news_mcp.rss_data_select_picker_ui import (
     ACTIVE_DATA_PICKERS,
     _DATA_PICKER_LOCK,
     get_selected_articles_for_channel,
