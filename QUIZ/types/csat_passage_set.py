@@ -3,7 +3,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from QUIZ.quiz_semantic_classifier import _embed_normalized
+from QUIZ.rag.quiz_semantic_classifier import _embed_normalized
 
 CIRCLE_NUMS = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩"]
 
