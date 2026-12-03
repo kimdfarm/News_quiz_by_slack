@@ -27,32 +27,37 @@ from QUIZ.llm_router import (
 
 _COMMON_QUIZ_GEN_SCHEMA: Dict[str, str] = {
     "user_text": "string",
+    "channel_id": "string | null",
     "topic": "string | null",
     "keyword": "string | null",
     "category": "string | null",
     "texts": "list[string] | null",
-    "documents": "list[object] | null",
+    "documents": "list[object] | dict[string, any] | null",
+    "data_dict": "dict[string, any] | null",
     "json_payload": "any | null",
     "file_path": "string | null",
-    "source_name": "string",
+    "source_name": "string | null",
+    "storage_mode": "sqlite | postgres",
     "limit": "integer | null",
     "num_choices": "integer | null",
     "num_correct": "integer | null",
+    "use_rag": "boolean | null",
     "rag_namespace": "string | null",
     "llm_rule": "string | null",
     "custom_rubric": "list[string] | null",
 }
 
 # 새 문제 유형을 확장할 때는 아래 리스트에 딕셔너리 1개씩만 추가하세요.
+# tool 이름과 quiz_mcp_server.py의 함수명은 반드시 동일해야 합니다.
 _QUIZ_TYPE_DEFINITIONS: List[Dict[str, Any]] = [
     {
-        "tool": "generate_multiple_choice_quiz_tool",
+        "tool": "generate_multiple_choice_quiz",
         "question_type": "multiple_choice",
         "is_essay": False,
         "default_limit": 4,
         "description": (
             "외부 텍스트/문서/JSON/파일 또는 RAG·소스 데이터를 바탕으로 "
-            "객관식(선지 선택형) 퀴즈를 생성하고 PROJECT 저장소에 저장합니다."
+            "객관식(선지 선택형) 퀴즈를 생성하고 저장소에 저장합니다."
         ),
         "intent_tags": [
             "객관식 퀴즈",
@@ -68,14 +73,14 @@ _QUIZ_TYPE_DEFINITIONS: List[Dict[str, Any]] = [
         ],
     },
     {
-        "tool": "generate_short_answer_quiz_tool",
+        "tool": "generate_short_answer_quiz",
         "question_type": "short_answer",
         "is_essay": True,
         "default_limit": 3,
         "description": (
             "외부 텍스트/문서/JSON/파일 또는 RAG·소스 데이터를 바탕으로 "
             "핵심 용어·개념·수치 등을 짧게 답하는 주관식(단답형) 퀴즈를 생성하고 "
-            "PROJECT 저장소에 저장합니다."
+            "저장소에 저장합니다."
         ),
         "intent_tags": [
             "주관식 퀴즈",
@@ -90,14 +95,14 @@ _QUIZ_TYPE_DEFINITIONS: List[Dict[str, Any]] = [
         ],
     },
     {
-        "tool": "generate_essay_quiz_tool",
+        "tool": "generate_essay_quiz",
         "question_type": "essay",
         "is_essay": True,
         "default_limit": 5,
         "description": (
             "외부 텍스트/문서/JSON/파일 또는 RAG·소스 데이터를 바탕으로 "
             "쟁점 분석·원인·견해를 논리적으로 작성하는 서술형(논술형) 퀴즈를 생성하고 "
-            "PROJECT 저장소에 저장합니다."
+            "저장소에 저장합니다."
         ),
         "intent_tags": [
             "서술형 퀴즈",
@@ -112,13 +117,13 @@ _QUIZ_TYPE_DEFINITIONS: List[Dict[str, Any]] = [
         ],
     },
     {
-        "tool": "generate_ox_quiz_tool",
+        "tool": "generate_ox_quiz",
         "question_type": "ox_quiz",
         "is_essay": False,
         "default_limit": 3,
         "description": (
             "외부 텍스트/문서/JSON/파일 또는 RAG·소스 데이터를 바탕으로 "
-            "진술의 참/거짓(O/X)을 판별하는 퀴즈를 생성하고 PROJECT 저장소에 저장합니다."
+            "진술의 참/거짓(O/X)을 판별하는 퀴즈를 생성하고 저장소에 저장합니다."
         ),
         "intent_tags": [
             "OX 퀴즈",
@@ -133,14 +138,14 @@ _QUIZ_TYPE_DEFINITIONS: List[Dict[str, Any]] = [
         ],
     },
     {
-        "tool": "generate_fill_blank_quiz_tool",
+        "tool": "generate_fill_blank_quiz",
         "question_type": "fill_in_the_blank",
         "is_essay": True,
         "default_limit": 3,
         "description": (
             "외부 텍스트/문서/JSON/파일 또는 RAG·소스 데이터를 바탕으로 "
             "핵심 개념이나 문장의 빈칸을 채우는 빈칸 추론형 퀴즈를 생성하고 "
-            "PROJECT 저장소에 저장합니다."
+            "저장소에 저장합니다."
         ),
         "intent_tags": [
             "빈칸 퀴즈",
@@ -155,14 +160,14 @@ _QUIZ_TYPE_DEFINITIONS: List[Dict[str, Any]] = [
         ],
     },
     {
-        "tool": "generate_multi_perspective_quiz_tool",
+        "tool": "generate_multi_perspective_quiz",
         "question_type": "multi_perspective",
         "is_essay": True,
         "default_limit": 6,
         "description": (
             "외부 텍스트/문서/JSON/파일 또는 RAG·소스 데이터를 바탕으로 "
             "복수 관점과 입장을 비교·논증하는 다각도 비교 서술형 퀴즈를 생성하고 "
-            "PROJECT 저장소에 저장합니다."
+            "저장소에 저장합니다."
         ),
         "intent_tags": [
             "다각도 비교 퀴즈",
@@ -182,18 +187,20 @@ _QUIZ_TYPE_DEFINITIONS: List[Dict[str, Any]] = [
 def _build_quiz_type_tools() -> List[Dict[str, Any]]:
     built: List[Dict[str, Any]] = []
     for item in _QUIZ_TYPE_DEFINITIONS:
-        built.append({
-            "tool": item["tool"],
-            "description": item["description"],
-            "intent_tags": list(item["intent_tags"]),
-            "examples": list(item["examples"]),
-            "schema": dict(_COMMON_QUIZ_GEN_SCHEMA),
-            "_meta": {
-                "question_type": item["question_type"],
-                "is_essay": item["is_essay"],
-                "default_limit": item["default_limit"],
-            },
-        })
+        built.append(
+            {
+                "tool": item["tool"],
+                "description": item["description"],
+                "intent_tags": list(item["intent_tags"]),
+                "examples": list(item["examples"]),
+                "schema": dict(_COMMON_QUIZ_GEN_SCHEMA),
+                "_meta": {
+                    "question_type": item["question_type"],
+                    "is_essay": item["is_essay"],
+                    "default_limit": item["default_limit"],
+                },
+            }
+        )
     return built
 
 
@@ -209,9 +216,19 @@ QUIZ_TYPE_META_BY_QTYPE: Dict[str, Dict[str, Any]] = {
 QUIZ_TOOL_REGISTRY: List[Dict[str, Any]] = [
     *QUIZ_TYPE_TOOLS,
     {
-        "tool": "regenerate_quiz_tool",
+        "tool": "generate_quiz",
         "description": (
-            "기존에 저장된 퀴즈를 바탕으로 관점이나 형식(객관식/서술형/선지 수)을 "
+            "요청 내용이나 question_type에 맞춰 퀴즈를 생성하고 저장소에 저장합니다. "
+            "유형이 명확히 지정되지 않았거나 범용 생성이 필요할 때 사용합니다."
+        ),
+        "intent_tags": ["퀴즈 생성", "문제 출제", "자동 퀴즈 생성"],
+        "examples": ["이 주제로 퀴즈 만들어줘", "핵심 내용 기반 문제 출제해줘"],
+        "schema": dict(_COMMON_QUIZ_GEN_SCHEMA) | {"question_type": "string | null"},
+    },
+    {
+        "tool": "regenerate_quiz",
+        "description": (
+            "기존에 저장된 퀴즈(quiz_id)를 바탕으로 관점이나 형식(객관식/서술형/선지 수)을 "
             "바꾼 변형 퀴즈를 새로 생성합니다."
         ),
         "intent_tags": ["퀴즈 재생성", "문제 변형", "다시 출제", "서술형으로 변환", "객관식으로 변환"],
@@ -220,56 +237,46 @@ QUIZ_TOOL_REGISTRY: List[Dict[str, Any]] = [
             "방금 문제 다른 관점으로 변형해줘",
         ],
         "schema": {
-            "quiz_id": "string | null",
-            "topic": "string | null",
+            "quiz_id": "string",
             "user_text": "string",
+            "topic": "string | null",
+            "storage_mode": "sqlite | postgres | null",
             "target_format": "essay | multiple_choice | null",
             "question_type": "string | null",
             "num_choices": "integer | null",
             "num_correct": "integer | null",
         },
     },
+
     {
-        "tool": "index_external_documents_tool",
-        "description": (
-            "외부 텍스트/문서/JSON/파일을 네임스페이스 분리된 FAISS 하이브리드 RAG "
-            "인덱스에 색인합니다."
-        ),
-        "intent_tags": ["문서 색인", "RAG 등록", "외부 자료 인덱싱", "네임스페이스 색인"],
-        "examples": [
-            "이 강의노트를 study 네임스페이스로 RAG 색인해줘",
-            "외부 문서 파일 퀴즈 RAG에 넣어줘",
-        ],
+        "tool": "list_quizzes",
+        "description": "저장된 퀴즈 목록을 조회합니다.",
+        "intent_tags": ["퀴즈 목록", "주제 목록", "저장된 퀴즈 조회"],
+        "examples": ["저장된 퀴즈 목록 보여줘", "AI 주제 퀴즈 목록 알려줘"],
         "schema": {
-            "texts": "list[string] | null",
-            "documents": "list[object] | null",
-            "json_payload": "any | null",
-            "file_path": "string | null",
-            "source_name": "string",
-            "category": "string",
-            "rag_namespace": "string | null",
+            "topic": "string | null",
+            "limit": "integer",
         },
     },
     {
-        "tool": "sync_quiz_rag_index_tool",
-        "description": "퀴즈 RAG 벡터·키워드 인덱스를 저장소/문서 기준으로 동기화합니다.",
-        "intent_tags": ["RAG 동기화", "인덱스 동기화", "퀴즈 벡터 갱신"],
-        "examples": ["퀴즈 RAG 인덱스 동기화해줘"],
+        "tool": "get_quiz_detail",
+        "description": "quiz_id로 저장된 퀴즈의 상세 데이터를 조회합니다.",
+        "intent_tags": ["퀴즈 상세", "특정 문제 조회", "퀴즈 내용 확인"],
+        "examples": ["quiz_12345 상세 내용 보여줘"],
         "schema": {
-            "storage_mode": "sqlite | postgres",
-            "rag_namespace": "string | null",
-            "documents": "list[object] | null",
+            "quiz_id": "string",
+            "topic": "string | null",
         },
     },
     {
-        "tool": "list_quiz_topics_tool",
-        "description": "PROJECT 저장소에 저장된 퀴즈 주제와 파일 목록을 조회합니다.",
-        "intent_tags": ["퀴즈 목록", "주제 목록", "저장된 퀴즈 파일"],
-        "examples": ["저장된 퀴즈 주제 목록 보여줘"],
+        "tool": "list_quiz_types",
+        "description": "등록된 퀴즈 유형 플러그인 목록과 메타데이터를 반환합니다.",
+        "intent_tags": ["퀴즈 유형 목록", "지원 문제 유형", "플러그인 조회"],
+        "examples": ["지원하는 퀴즈 유형 알려줘"],
         "schema": {},
     },
     {
-        "tool": "query_quizzes_tool",
+        "tool": "query_quizzes",
         "description": "주제, quiz_id, 키워드로 저장된 퀴즈 레코드를 검색·조회합니다.",
         "intent_tags": ["퀴즈 조회", "문제 검색", "퀴즈 확인"],
         "examples": ["AI 관련 저장된 퀴즈 찾아줘", "quiz_12345 내용 보여줘"],
@@ -281,10 +288,10 @@ QUIZ_TOOL_REGISTRY: List[Dict[str, Any]] = [
         },
     },
     {
-        "tool": "import_quiz_records_tool",
-        "description": "외부 퀴즈 JSON 데이터를 검증한 뒤 PROJECT 저장소에 적재합니다.",
+        "tool": "import_quiz_records",
+        "description": "외부 퀴즈 JSON 데이터를 검증한 뒤 저장소에 적재합니다.",
         "intent_tags": ["퀴즈 JSON 가져오기", "퀴즈 임포트", "문제 JSON 넣기"],
-        "examples": ["이 퀴즈 JSON을 PROJECT에 넣어줘"],
+        "examples": ["이 퀴즈 JSON을 저장소에 넣어줘"],
         "schema": {
             "json_payload": "any",
             "fallback_topic": "string | null",
@@ -292,7 +299,7 @@ QUIZ_TOOL_REGISTRY: List[Dict[str, Any]] = [
         },
     },
     {
-        "tool": "delete_quiz_tool",
+        "tool": "delete_quiz",
         "description": "quiz_id, topic 또는 전체 기준으로 저장된 퀴즈를 삭제합니다.",
         "intent_tags": ["퀴즈 삭제", "문제 지우기", "주제 퀴즈 삭제"],
         "examples": ["AI 주제 퀴즈 삭제해줘", "quiz_abc123 지워줘"],
@@ -303,7 +310,7 @@ QUIZ_TOOL_REGISTRY: List[Dict[str, Any]] = [
         },
     },
     {
-        "tool": "export_quiz_bundle_tool",
+        "tool": "export_quiz_bundle",
         "description": "저장된 퀴즈들을 문제집 번들 JSON 파일로 내보냅니다.",
         "intent_tags": ["번들 내보내기", "문제집 추출", "퀴즈 익스포트"],
         "examples": ["csat_2col 스타일로 퀴즈 번들 내보내줘"],
@@ -312,6 +319,123 @@ QUIZ_TOOL_REGISTRY: List[Dict[str, Any]] = [
             "template_style": "string",
             "output_filename": "string | null",
         },
+    },
+    {
+        "tool": "generate_custom_quiz",
+        "description": (
+            "dict 형태로 여러 개 넣은 커스텀 데이터나 선택한 자료를 바탕으로 "
+            "RAG 의존 없이 또는 병행하여 퀴즈를 생성합니다."
+        ),
+        "intent_tags": ["커스텀 데이터 퀴즈", "선택 자료 출제", "dict 데이터 퀴즈"],
+        "examples": [
+            "이 데이터 딕셔너리들로 커스텀 퀴즈 만들어줘",
+            "선택한 자료들만 넣어서 문제 출제해줘",
+        ],
+        "schema": dict(_COMMON_QUIZ_GEN_SCHEMA) | {"question_type": "string | null"},
+    },
+    {
+        "tool": "generate_template_csat_quiz",
+        "description": "수능 지문형 템플릿과 선택한 데이터(dict)로 객관식(M지선 N답형) 퀴즈를 생성합니다.",
+        "intent_tags": ["수능 템플릿 퀴즈", "템플릿 객관식", "선택 데이터 지선다"],
+        "examples": ["선택한 자료들로 수능형 6지선 2답형 만들어줘"],
+        "schema": dict(_COMMON_QUIZ_GEN_SCHEMA),
+    },
+    {
+        "tool": "generate_template_comparison_quiz",
+        "description": "관점 비교 템플릿과 선택한 데이터(dict)로 비교 서술형 퀴즈를 생성합니다.",
+        "intent_tags": ["비교 템플릿 퀴즈", "관점 비교 템플릿", "선택 데이터 비교형"],
+        "examples": ["이 자료들로 관점 비교 템플릿 퀴즈 만들어줘"],
+        "schema": dict(_COMMON_QUIZ_GEN_SCHEMA),
+    },
+    {
+        "tool": "generate_template_ox_quiz",
+        "description": "OX 진위 판별 템플릿과 선택한 데이터(dict)로 OX 퀴즈를 생성합니다.",
+        "intent_tags": ["OX 템플릿 퀴즈", "참거짓 템플릿", "선택 데이터 OX"],
+        "examples": ["이 자료들로 OX 템플릿 문제 만들어줘"],
+        "schema": dict(_COMMON_QUIZ_GEN_SCHEMA),
+    },
+    {
+        "tool": "generate_custom_selected_quiz",
+        "description": (
+            "조회 선택 UI에서 직접 고른 데이터(최대 4개)나 data_dict·선택 자료를 "
+            "RAG 검색 없이 직접 꺼내어 퀴즈를 생성하고 저장소에 저장합니다."
+        ),
+        "intent_tags": [
+            "선택 데이터 직접 출제",
+            "고른 자료로 문제 생성",
+            "선택 UI 퀴즈",
+            "최대 4개 선택 출제",
+            "직접 꺼낸 데이터 퀴즈",
+        ],
+        "examples": [
+            "선택한 뉴스로 문제 만들어줘",
+            "고른 자료 꺼내서 객관식 퀴즈 내줘",
+            "선택한 데이터로 OX 퀴즈 만들어줘",
+        ],
+        "schema": dict(_COMMON_QUIZ_GEN_SCHEMA) | {"question_type": "string | null"},
+    },
+    {
+        "tool": "generate_custom_quiz",
+        "description": (
+            "dict 형태로 여러 개 넣은 커스텀 데이터나 직접 선택한 자료를 꺼내어 "
+            "RAG 의존 없이 또는 병행하여 퀴즈를 생성합니다."
+        ),
+        "intent_tags": [
+            "커스텀 데이터 퀴즈",
+            "선택 자료 출제",
+            "dict 데이터 퀴즈",
+            "직접 넣은 데이터 출제",
+        ],
+        "examples": [
+            "이 데이터 딕셔너리들로 커스텀 퀴즈 만들어줘",
+            "선택한 자료들만 꺼내서 문제 출제해줘",
+        ],
+        "schema": dict(_COMMON_QUIZ_GEN_SCHEMA) | {"question_type": "string | null"},
+    },
+    {
+        "tool": "generate_template_csat_quiz",
+        "description": (
+            "직접 꺼낸 선택 데이터(dict)를 바탕으로 수능 지문형 템플릿의 "
+            "객관식(M지선 N답형, 최대 10지선다) 퀴즈를 생성합니다."
+        ),
+        "intent_tags": [
+            "수능 템플릿 퀴즈",
+            "템플릿 객관식",
+            "선택 데이터 지선다",
+            "직접 데이터 수능형",
+        ],
+        "examples": ["선택한 자료들로 수능형 6지선 2답형 만들어줘"],
+        "schema": dict(_COMMON_QUIZ_GEN_SCHEMA),
+    },
+    {
+        "tool": "generate_template_comparison_quiz",
+        "description": (
+            "직접 꺼낸 선택 데이터(dict)를 바탕으로 다각도 관점 비교 템플릿의 "
+            "비교 서술형 퀴즈를 생성합니다."
+        ),
+        "intent_tags": [
+            "비교 템플릿 퀴즈",
+            "관점 비교 템플릿",
+            "선택 데이터 비교형",
+            "직접 데이터 비교형",
+        ],
+        "examples": ["이 자료들로 관점 비교 템플릿 퀴즈 만들어줘"],
+        "schema": dict(_COMMON_QUIZ_GEN_SCHEMA),
+    },
+    {
+        "tool": "generate_template_ox_quiz",
+        "description": (
+            "직접 꺼낸 선택 데이터(dict)를 바탕으로 OX 진위 판별 템플릿의 "
+            "참/거짓(O/X) 퀴즈를 생성합니다."
+        ),
+        "intent_tags": [
+            "OX 템플릿 퀴즈",
+            "참거짓 템플릿",
+            "선택 데이터 OX",
+            "직접 데이터 OX형",
+        ],
+        "examples": ["이 자료들로 OX 템플릿 문제 만들어줘"],
+        "schema": dict(_COMMON_QUIZ_GEN_SCHEMA),
     },
 ]
 
@@ -325,7 +449,7 @@ def interpret_quiz_request_with_llm(
 ) -> Dict[str, Any]:
     """
     사용자 요청 글에서 문제 유형·선지 수·정답 수·최대 참조 자료 수(limit)·키워드 등을
-    규칙/정규식 하드코딩 없이 LLM으로 해석합니다.
+    LLM으로 해석합니다.
     """
     prompt = (
         "당신은 퀴즈 요청 해석기입니다. 사용자 요청 글을 읽고 출제 조건을 구조화된 JSON 1개로만 반환하세요.\n"
@@ -355,7 +479,6 @@ def interpret_quiz_request_with_llm(
     meta = QUIZ_TYPE_META_BY_QTYPE.get(q_type or "") or {}
 
     raw_limit = parsed.get("limit")
-    resolved_limit: int
     try:
         lim_val = int(raw_limit)
         resolved_limit = lim_val if lim_val > 0 else int(meta.get("default_limit") or default_limit)
@@ -475,6 +598,10 @@ def route_quiz_tool(
     )
 
     user_payload = clean_text
+    if ctx.get("channel_id") and not clean_str_arg(merged.get("channel_id")):
+        merged["channel_id"] = str(ctx["channel_id"]).strip()
+    if isinstance(ctx.get("data_dict"), dict) and not merged.get("data_dict"):
+        merged["data_dict"] = ctx["data_dict"]
     if ctx:
         user_payload = (
             f"요청: {clean_text}\n"

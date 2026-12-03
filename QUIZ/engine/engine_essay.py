@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
+import re
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Callable, Optional
 
 from QUIZ.engine.engine_common import QuizGenState, collect_article_urls
 from QUIZ.types import get_quiz_type_spec
@@ -130,3 +132,95 @@ def build_essay_and_finalize(
     if state.get("rag_feedback"):
         normalized_essay["rag_warning"] = state["rag_feedback"]
     return normalized_essay
+
+
+def _extract_json(raw: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    cleaned = re.sub(r"```(?:json)?\s*|\s*```", "", str(raw), flags=re.IGNORECASE).strip()
+    try:
+        obj = json.loads(cleaned)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                return obj if isinstance(obj, dict) else None
+            except Exception:
+                return None
+    return None
+
+
+def grade_essay_submission(
+    *,
+    quiz_record: Dict[str, Any],
+    user_answer: str,
+    llm_call_fn: Callable[[str, int], Optional[str]],
+) -> Dict[str, Any]:
+    """서술형 사용자 답안을 지문·모범답안·루브릭 기준으로 채점하고 피드백을 생성합니다."""
+    questions = quiz_record.get("questions") or []
+    first_q = questions[0] if questions and isinstance(questions[0], dict) else {}
+
+    stem = str(first_q.get("stem") or quiz_record.get("title") or "")
+    passage = str(quiz_record.get("passage") or "")
+    model_answer = str(first_q.get("answer") or "")
+    explanation = str(first_q.get("explanation") or "")
+    rubric: List[str] = list(quiz_record.get("rubric") or [
+        "핵심 쟁점과 근거의 정확성",
+        "지문 사실 기반의 논리적 전개",
+        "누락된 관점이나 한계 보완 여부",
+    ])
+
+    clean_ans = (user_answer or "").strip()
+    if not clean_ans:
+        return {
+            "score": 0,
+            "max_score": 100,
+            "summary_feedback": "답안이 비어 있습니다. 지문의 핵심 근거와 본인의 논지를 작성해 제출해 주세요.",
+            "strengths": [],
+            "improvements": ["문항에서 요구하는 핵심 쟁점과 근거를 최소 2~3문장 이상으로 작성하세요."],
+            "rubric_breakdown": [],
+            "model_answer": model_answer,
+            "explanation": explanation,
+        }
+
+    prompt = (
+        "당신은 엄격하고 건설적인 서술형 평가 채점관입니다. 반드시 한국어 JSON만 출력하세요.\n"
+        "제시된 지문, 문항, 채점 기준(rubric), 모범 답안 요지를 바탕으로 응시자 답안을 채점하세요.\n"
+        "지문에 없는 내용을 사실처럼 지어낸 경우 감점 사유에 명시하세요.\n\n"
+        f"[문항]\n{stem}\n\n"
+        f"[지문]\n{passage[:2500]}\n\n"
+        f"[모범 답안 요지]\n{model_answer}\n\n"
+        f"[해설]\n{explanation}\n\n"
+        f"[채점 기준]\n" + "\n".join(f"- {r}" for r in rubric) + "\n\n"
+        f"[응시자 답안]\n{clean_ans}\n\n"
+        "출력 JSON 형식:\n"
+        "{\n"
+        '  "score": 0,\n'
+        '  "max_score": 100,\n'
+        '  "summary_feedback": "전체 총평",\n'
+        '  "strengths": ["잘한 점 1"],\n'
+        '  "improvements": ["보완할 점 1"],\n'
+        '  "rubric_breakdown": [\n'
+        '    {"criterion": "기준명", "earned": 0, "possible": 30, "comment": "평가 코멘트"}\n'
+        "  ]\n"
+        "}"
+    )
+
+    parsed = _extract_json(llm_call_fn(prompt, 2000)) or {}
+    try:
+        score = max(0, min(100, int(parsed.get("score", 0))))
+    except (TypeError, ValueError):
+        score = 0
+
+    return {
+        "score": score,
+        "max_score": 100,
+        "summary_feedback": str(parsed.get("summary_feedback") or "채점이 완료되었습니다."),
+        "strengths": list(parsed.get("strengths") or []),
+        "improvements": list(parsed.get("improvements") or []),
+        "rubric_breakdown": list(parsed.get("rubric_breakdown") or []),
+        "model_answer": model_answer,
+        "explanation": explanation,
+    }

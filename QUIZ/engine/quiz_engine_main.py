@@ -46,6 +46,10 @@ from QUIZ.rag.quiz_semantic_classifier import classify_articles_flow
 from QUIZ.sources.base import get_active_quiz_source, normalize_source_document
 from QUIZ.types import get_quiz_type_names, get_quiz_type_spec, load_all_quiz_types
 
+from QUIZ.engine.engine_fill_blank import build_fill_blank_and_finalize
+from QUIZ.engine.engine_multi_perspective import build_multi_perspective_and_finalize
+from QUIZ.engine.engine_ox import build_ox_and_finalize
+from QUIZ.engine.engine_short_answer import build_short_answer_and_finalize
 load_all_quiz_types()
 QUIZ_TYPES = get_quiz_type_names()
 
@@ -89,6 +93,23 @@ def _infer_type_with_llm(
         return picked
     return pick_mc_type_name(available)
 
+def _prettify_topic_from_title(
+    current_topic: Optional[str],
+    title: Optional[str],
+    fallback_type: str,
+) -> str:
+    clean_title = re.sub(r"\s+", " ", str(title or "")).strip()
+    clean_topic = str(current_topic or "").strip()
+
+    is_unfriendly = (
+        not clean_topic
+        or clean_topic.startswith("random_")
+        or clean_topic in {"핵심_쟁점", "핵심 쟁점", "general", "AUTO"}
+    )
+    if clean_title and is_unfriendly:
+        # 너무 길면 앞부분 핵심 구문 위주로 다듬기
+        return clean_title[:40].rstrip(" .,:;·-")
+    return clean_topic or clean_title or f"{fallback_type} 퀴즈"
 
 def generate_and_save_quiz_with_graph(
     user_text: str,
@@ -700,8 +721,17 @@ def generate_and_save_quiz_with_graph(
         draft = dict(state.get("draft_quiz") or {})
         q_type = state.get("question_type") or resolved_type
         spec = get_quiz_type_spec(q_type)
-        _, allow_choices = _resolve_essay_and_choices_flag(state, spec)
 
+        if q_type == "ox_quiz":
+            return {"draft_quiz": build_ox_and_finalize(state, draft, active_mode, DEFAULT_RUBRIC)}
+        if q_type == "multi_perspective":
+            return {"draft_quiz": build_multi_perspective_and_finalize(state, draft, active_mode)}
+        if q_type == "fill_in_the_blank":
+            return {"draft_quiz": build_fill_blank_and_finalize(state, draft, active_mode)}
+        if q_type == "short_answer":
+            return {"draft_quiz": build_short_answer_and_finalize(state, draft, active_mode)}
+
+        _, allow_choices = _resolve_essay_and_choices_flag(state, spec)
         if not allow_choices:
             finalized_essay = build_essay_and_finalize(
                 state=state,
@@ -721,7 +751,7 @@ def generate_and_save_quiz_with_graph(
             active_mode=active_mode,
             default_n=n_cnt,
             default_m=m_cnt,
-            max_n=max_n,
+            max_n=10,
             llm_call_fn=llm_call_fn,
         )
         return {"draft_quiz": finalized_mc}
@@ -931,7 +961,12 @@ def generate_and_save_quiz_with_graph(
     )
 
     quiz_record = dict(final_state["draft_quiz"])
-    quiz_record["topic"] = final_state["keyword"] or topic_label
+    resolved_topic = _prettify_topic_from_title(
+        current_topic=quiz_record.get("topic") or final_state.get("keyword"),
+        title=quiz_record.get("title"),
+        fallback_type=resolved_type,
+    )
+    quiz_record["topic"] = resolved_topic
     quiz_record["storage_mode"] = active_mode
     quiz_record["quality_report"] = final_state["quality_report"]
     final_articles = final_state.get("articles") or []
@@ -971,7 +1006,7 @@ def generate_and_save_quiz_with_graph(
             "aborted": True,
         }
 
-    saved_path = dbms.save_quiz(topic=quiz_record["topic"], quiz_record=quiz_record)
+    saved_path = dbms.save_quiz(topic=resolved_topic, quiz_record=quiz_record)
     result: Dict[str, Any] = {
         "quiz_record": quiz_record,
         "saved_path": saved_path,

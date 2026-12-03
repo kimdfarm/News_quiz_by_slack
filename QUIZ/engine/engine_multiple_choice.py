@@ -25,7 +25,35 @@ def wants_multiple_choice(user_text: str) -> bool:
         return True
     return False
 
+MAX_MULTI_CHOICES = 10
+CIRCLE_NUMS_10 = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩"]
 
+
+def parse_m_n_from_text(
+    user_text: str,
+    default_m: int = 5,
+    default_n: int = 1,
+) -> Tuple[int, int]:
+    """'7지선 3다형', '8지선다', '10지선 2답형' 등에서 M, N을 추출 (최대 10)."""
+    text = str(user_text or "")
+    m_val = default_m
+    n_val = default_n
+
+    m_match = re.search(r"(\d{1,2})\s*지\s*선", text)
+    if m_match:
+        m_val = int(m_match.group(1))
+
+    n_match = re.search(r"(\d{1,2})\s*다\s*형", text)
+    if n_match:
+        n_val = int(n_match.group(1))
+
+    return clamp_choice_counts(
+        raw_choices=m_val,
+        raw_correct=n_val,
+        default_n=default_m,
+        default_m=default_n,
+        max_choices=MAX_MULTI_CHOICES,
+    )
 def pick_mc_type_name(
     available: Dict[str, Dict[str, Any]], preferred: Optional[str] = None
 ) -> str:

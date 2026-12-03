@@ -43,7 +43,70 @@ KOREAN_ONLY_RULE = (
     " 문장이나 영문 선지로 출력하지 마세요(고유명사·약어만 예외)."
     " 모든 문장과 선택지는 중간에 끊기지 않고 문법적으로 완결되게 작성하세요."
 )
+QUIZ_TYPE_PROMPTS: Dict[str, Dict[str, Any]] = {
+    "ox_quiz": {
+        "label": "OX 진위 판별형",
+        "is_essay": False,
+        "default_choices": ["O (참)", "X (거짓)"],
+        "rule": (
+            "지문과 자료의 사실 관계에 근거해 참/거짓(O/X)을 판별하는 문항을 출제하세요. "
+            "진술문은 명확한 사실·인과관계를 담아 작성하고, choices에는 ['O (참)', 'X (거짓)']를 넣으며, "
+            "정답(O 또는 X)과 지문 근거 기반 해설을 포함하세요."
+        ),
+    },
+    "multi_perspective": {
+        "label": "관점 비교 서술형",
+        "is_essay": True,
+        "default_choices": [],
+        "rule": (
+            "서로 다른 입장·관점·이해관계자의 시각이나 장단점을 비교·대조하여 논술하는 서술형 문항을 출제하세요. "
+            "단순 요약이 아니라 '비교 기준(비용, 리스크, 실현 가능성, 파급효과 등)'을 명시해 "
+            "두 관점 이상의 차이와 한계를 함께 서술하도록 유도하세요. choices는 반드시 []로 두세요."
+        ),
+    },
+    "fill_in_the_blank": {
+        "label": "빈칸 추론형",
+        "is_essay": True,
+        "default_choices": [],
+        "rule": (
+            "핵심 개념·용어·원리·조건이 들어갈 자리(예: `( 괄호 )` 또는 `____`)를 빈칸으로 두고 "
+            "문맥상 알맞은 내용을 추론해 적도록 출제하세요. 빈칸 위치가 문항이나 제시문에 명확히 드러나야 하며, "
+            "정답과 추론 근거 해설을 작성하세요."
+        ),
+    },
+    "short_answer": {
+        "label": "단답형 주관식",
+        "is_essay": True,
+        "default_choices": [],
+        "rule": (
+            "핵심 용어, 개념명, 정책·기술명, 수치 등 명확한 단답으로 답할 수 있는 주관식 문항을 출제하세요. "
+            "모호한 장문 대신 핵심 정답과 인정 가능한 표현, 근거 해설을 제시하세요."
+        ),
+    },
+    "essay": {
+        "label": "일반 서술형",
+        "is_essay": True,
+        "default_choices": [],
+        "rule": (
+            "핵심 쟁점의 원인, 구조적 맥락, 한계 및 대응 방안을 논리적으로 서술하는 문항을 출제하세요. "
+            "choices는 반드시 []로 두세요."
+        ),
+    },
+    "multiple_choice": {
+        "label": "객관식 선지형",
+        "is_essay": False,
+        "default_choices": [],
+        "rule": (
+            "지문과 자료를 바탕으로 정오를 판별하는 객관식 문항을 출제하고, "
+            "명시된 정답 번호와 개수에 맞춰 완결된 선택지들을 구성하세요."
+        ),
+    },
+}
 
+
+def get_quiz_type_prompt_spec(question_type: Optional[str]) -> Dict[str, Any]:
+    key = str(question_type or "multiple_choice").strip()
+    return QUIZ_TYPE_PROMPTS.get(key) or QUIZ_TYPE_PROMPTS["multiple_choice"]
 
 class QuizGenState(TypedDict):
     user_text: str

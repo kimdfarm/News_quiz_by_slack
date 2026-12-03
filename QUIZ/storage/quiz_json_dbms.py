@@ -169,6 +169,7 @@ class QuizProjectDBMS:
         return matched
 
     # --- 3. DELETE ---
+    # --- 3. DELETE ---
     def delete_quiz(self, quiz_id: str) -> bool:
         index_data = self._read_json(self.index_path)
         meta = (index_data.get("quizzes") or {}).get(quiz_id)
@@ -178,11 +179,16 @@ class QuizProjectDBMS:
         fp = os.path.join(self.base_dir, meta["file"])
         if os.path.exists(fp):
             doc = self._read_json(fp)
-            doc["records"] = [
+            remaining = [
                 r for r in (doc.get("records") or []) if r.get("quiz_id") != quiz_id
             ]
-            doc["updated_at"] = datetime.now().isoformat()
-            self._atomic_write(fp, doc)
+            if remaining:
+                doc["records"] = remaining
+                doc["updated_at"] = datetime.now().isoformat()
+                self._atomic_write(fp, doc)
+            else:
+                # 남은 퀴즈가 없으면 PROJECT/<주제>.json 파일을 물리적으로 삭제
+                os.remove(fp)
 
         (index_data.get("quizzes") or {}).pop(quiz_id, None)
         index_data["threads"] = {
