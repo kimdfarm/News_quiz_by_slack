@@ -27,7 +27,13 @@ def pick_essay_type_name(
         and not bool(available[preferred].get("allow_choices"))
     ):
         return preferred
-    for cand in ("multi_perspective", "custom_rubric_essay", "essay"):
+    for cand in (
+        "multi_perspective",
+        "cause_effect_essay",
+        "critique_limitation_essay",
+        "custom_rubric_essay",
+        "essay",
+    ):
         if cand in available and not bool(available[cand].get("allow_choices")):
             return cand
     return preferred or "custom_rubric_essay"

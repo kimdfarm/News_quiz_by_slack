@@ -111,6 +111,24 @@ def _prettify_topic_from_title(
         return clean_title[:40].rstrip(" .,:;·-")
     return clean_topic or clean_title or f"{fallback_type} 퀴즈"
 
+def _shrink_articles_randomly(
+    articles: List[Dict[str, Any]],
+    *,
+    force_min: int = 1,
+    force_max: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """보유 자료 수를 임의/랜덤하게 줄여서 새로운 부분집합을 반환합니다."""
+    pool = [a for a in (articles or []) if isinstance(a, dict)]
+    if not pool:
+        return []
+    if len(pool) == 1:
+        return list(pool)
+
+    upper = len(pool) - 1 if force_max is None else max(force_min, min(force_max, len(pool) - 1))
+    lower = max(1, min(force_min, upper))
+    target_k = random.randint(lower, upper)
+    return random.sample(pool, k=target_k)
+
 def generate_and_save_quiz_with_graph(
     user_text: str,
     fetch_articles_fn: Optional[Callable[..., List[Dict[str, Any]]]],
@@ -526,6 +544,10 @@ def generate_and_save_quiz_with_graph(
             + f"참고 자료 ({disp_limit}건):\n{ctx}\n\n"
             "참고 자료들의 사실과 관점을 하나의 자연스러운 비문학 지문(passage)으로"
             " 통합 작성하세요.\n"
+            "- 참고 자료에 명시된 사실·주체·출처만 사용하고, 자료에 없는 보도 관계나"
+            " 외부 사실을 임의로 지어내지 마세요.\n"
+            "- 여러 자료의 내용이 서로 다른 대상·사건을 다루는 경우, 각 주체와"
+            " 핵심 내용을 혼동하지 않도록 구분해 서술하세요.\n"
             "- '[1]', '사실:', '관점(비판):' 같은 요약 태그나 번호 목록을"
             " 절대 쓰지 마세요.\n"
             "- 도입 → 전개 → 쟁점/한계 → 정리의 흐름이 자연스럽게 이어지는"
@@ -536,7 +558,7 @@ def generate_and_save_quiz_with_graph(
             '  "title": "문제 세트 제목",\n'
             '  "passage": "자연스럽게 이어지는 비문학 지문",\n'
             '  "source_excerpts": [\n'
-            '    {"source": "출처/제목", "summary": "핵심 사실·관점 요약"}\n'
+            '    {"source": "출처/제목", "summary": "지문에 반영된 핵심 사실·관점"}\n'
             "  ]\n"
             "}"
         )
@@ -609,16 +631,18 @@ def generate_and_save_quiz_with_graph(
 
         if is_essay:
             q_rule = (
-                "서술형 1문항을 한국어로 출제하세요. 단순 요약이 아닌 관점"
-                " 비교·한계 비판·논증형 문항(stem)과 "
-                "모범 답안 요지(answer), 해설(explanation), 채점 기준(rubric)을"
-                " 작성하세요."
+                "서술형 1문항을 한국어로 출제하세요. 반드시 제공된 [배경 지문]에"
+                " 실제로 등장하는 주체·사건·근거만 바탕으로 문항(stem)을 만들고,"
+                " 지문에 없는 보도나 관계를 사실처럼 전제하지 마세요.\n"
+                "모범 답안 요지(answer), 해설(explanation), 그리고 총점과 항목별"
+                " 배점·척도가 일치하는 채점 기준(rubric)을 작성하세요."
             )
         else:
             q_rule = (
                 f"객관식 1문항의 질문 문장(stem)만 한국어로 작성하세요. "
                 "stem에는 배경 지문 내용을 다시 쓰거나 '1. ... 2. ...' / '① ... ②"
                 " ...' 형태의 선택지를 절대 포함하지 마세요. "
+                "반드시 [배경 지문]에 근거한 내용만 출제하세요.\n"
                 f"정답 번호 배열(answer_indices)은 반드시 {target_indices}로"
                 " 설정하고, 정답 요약(answer), 해설(explanation), 채점"
                 " 기준(rubric)을 작성하세요."
@@ -844,7 +868,10 @@ def generate_and_save_quiz_with_graph(
             " 지문과 모순되는 점이 없는가?\n"
             "2. 객관식(is_essay=false)인데 선택지(choices)가 누락되거나 중간에 잘렸거나"
             " 정답 번호가 비어있지 않은가?\n"
-            "3. 문제 지문과 문항 요구사항이 서로 논리적으로 맞물리는가?\n"
+            "3. 문항(stem)과 해설(explanation)이 지문(passage)에 없는 보도·주체·사실을"
+            " 사실처럼 단정하거나 지문과 충돌하지 않는가?\n"
+            "4. 채점 기준(rubric)의 배점과 평가 척도가 서로 모순되지 않고 문항 요구와"
+            " 맞물리는가?\n"
             "검증 대상 JSON:\n"
             f"{json.dumps(sanitized_for_judge, ensure_ascii=False)[:3000]}\n\n"
             '출력 형식: {"passed": true, "score": 0.9, "feedback": "개선점 또는'
@@ -872,13 +899,63 @@ def generate_and_save_quiz_with_graph(
             "retry_count": next_retry,
         }
 
+
+
+    def node_shrink_articles(state: QuizGenState) -> Dict[str, Any]:
+        current_articles = list(state.get("articles") or [])
+        shrink_cnt = int(state.get("shrink_retry_count") or 0) + 1
+
+        # 1차 축소: 2개 또는 (현재-1)개 수준으로 랜덤 축소, 2차 이상이면 1~2개 집중 축소
+        if shrink_cnt == 1:
+            reduced = _shrink_articles_randomly(current_articles, force_min=1, force_max=2)
+        else:
+            reduced = _shrink_articles_randomly(current_articles, force_min=1, force_max=1)
+
+        if not reduced and current_articles:
+            reduced = [random.choice(current_articles)]
+
+        prev_fb = str((state.get("quality_report") or {}).get("feedback") or "").strip()
+        updated_fb = (
+            f"{prev_fb} | 자료 수를 {len(current_articles)}개에서 {len(reduced)}개로 "
+            "줄여 핵심 근거만 남겼으니 지문과 문항을 다시 구성하세요."
+        ).strip(" |")
+
+        return {
+            "articles": reduced,
+            "source_display_limit": len(reduced),
+            "shrink_retry_count": shrink_cnt,
+            "quality_report": {
+                **(state.get("quality_report") or {}),
+                "passed": False,
+                "feedback": updated_fb,
+            },
+        }
+
     def route_after_verify(state: QuizGenState) -> str:
-        if state["quality_report"].get("passed"):
+        if (state.get("quality_report") or {}).get("passed"):
             return "done"
-        if int(state.get("retry_count") or 0) >= 2:
+
+        retry_cnt = int(state.get("retry_count") or 0)
+        shrink_cnt = int(state.get("shrink_retry_count") or 0)
+        articles = list(state.get("articles") or [])
+        fb_low = str((state.get("quality_report") or {}).get("feedback") or "").lower()
+
+        # 자료가 2개 이상이고, 산만함/불일치/부족 피드백이 있거나 일반 재시도 한도에 도달한 경우
+        # 자료 개수를 랜덤/임의로 줄여서 지문부터 재생성
+        should_shrink = (
+            len(articles) > 1
+            and shrink_cnt < 2
+            and (
+                retry_cnt >= 1
+                or any(k in fb_low for k in ("산만", "모순", "불일치", "부족", "중복", "관점", "비교"))
+            )
+        )
+        if should_shrink:
+            return "shrink"
+
+        if retry_cnt >= 2:
             return "done"
         return "retry"
-
     graph = StateGraph(QuizGenState)
     graph.add_node("fetch_rag", node_fetch_rag)
     graph.add_node("judge_relevance", node_judge_relevance)
@@ -889,6 +966,7 @@ def generate_and_save_quiz_with_graph(
     graph.add_node("generate_question", node_generate_question)
     graph.add_node("generate_choices", node_generate_choices)
     graph.add_node("verify", node_verify)
+    graph.add_node("shrink_articles", node_shrink_articles)
 
     graph.set_entry_point("fetch_rag")
     graph.add_edge("fetch_rag", "judge_relevance")
@@ -908,8 +986,15 @@ def generate_and_save_quiz_with_graph(
     graph.add_edge("generate_question", "generate_choices")
     graph.add_edge("generate_choices", "verify")
     graph.add_conditional_edges(
-        "verify", route_after_verify, {"retry": "generate_question", "done": END}
+        "verify",
+        route_after_verify,
+        {
+            "shrink": "shrink_articles",
+            "retry": "generate_question",
+            "done": END,
+        },
     )
+    graph.add_edge("shrink_articles", "generate_passage")
     compiled = graph.compile()
 
     initial_state: QuizGenState = {

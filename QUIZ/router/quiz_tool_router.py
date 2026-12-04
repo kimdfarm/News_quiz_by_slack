@@ -249,16 +249,6 @@ QUIZ_TOOL_REGISTRY: List[Dict[str, Any]] = [
     },
 
     {
-        "tool": "list_quizzes",
-        "description": "저장된 퀴즈 목록을 조회합니다.",
-        "intent_tags": ["퀴즈 목록", "주제 목록", "저장된 퀴즈 조회"],
-        "examples": ["저장된 퀴즈 목록 보여줘", "AI 주제 퀴즈 목록 알려줘"],
-        "schema": {
-            "topic": "string | null",
-            "limit": "integer",
-        },
-    },
-    {
         "tool": "get_quiz_detail",
         "description": "quiz_id로 저장된 퀴즈의 상세 데이터를 조회합니다.",
         "intent_tags": ["퀴즈 상세", "특정 문제 조회", "퀴즈 내용 확인"],
