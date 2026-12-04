@@ -9,7 +9,7 @@ import re
 import sys
 from typing import Any, Callable, Dict, List, Optional, Union
 import xml.etree.ElementTree as ET
-
+import traceback
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 import feedparser
@@ -711,9 +711,10 @@ def crawl_and_save_rss(
                 })
             except Exception as e:
                 print(
-                    f"  [!] 저장 오류 발생, 백업 로그에 기록합니다: {e}",
-                    file=sys.stderr,
-                )
+        f"  [!] 저장 오류 발생, 백업 로그에 기록합니다: {e}",
+        file=sys.stderr,
+    )
+                traceback.print_exception(type(e), e, e.__traceback__, file=sys.stderr)
                 _append_backup_record(article_data)
                 backup_count += 1
 

@@ -1,0 +1,121 @@
+{
+  "schema_version": "1.0",
+  "topic": "카카오뱅크",
+  "created_at": "2026-12-04T13:51:36.891462",
+  "updated_at": "2026-12-04T13:51:36.893669",
+  "records": [
+    {
+      "title": "카카오뱅크 사업자 인증 서비스 확대 및 콘텐츠 IP 시장 동향 분석",
+      "passage": "최근 카카오뱅크가 사업자 간편인증 서비스를 확대하며 금융 서비스의 접근성을 높이는 데 기여하고 있다. 국세청, 홈택스, 고용24 등 다양한 공공기관과의 연동을 통해 개인사업자의 업무 편의성을 크게 개선했으며, 특히 ‘ABFI’ 플랫폼과 같은 데이터 기반 금융 인프라를 통해 자산 생성부터 회수까지 전 과정을 데이터로 검증하는 혁신적인 시스템을 구축했다. 이러한 노력의 일환으로, 카카오뱅크는 사업자 인증 영토를 넓히고 있으며, 전자서명 인증 사업 영역까지 확장하는 전략을 추진하고 있다. 동시에, KT밀리의서재가 자체 제작 오리지널 IP를 기반으로 ‘2026 콘텐츠IP 마켓’에 참가하며 글로벌 진출을 확대하고 있다. 웹툰, 웹소설, 일반 도서 등 다양한 IP를 선보이며 해외 파트너와의 협력을 모색하고 있으며, ‘2026 월드 웹툰 페스티벌’에 참여하여 콘텐츠 체험 부스를 운영하고 일반 관람객에게 작품을 소개하고 있다. 이러한 IP 시장에서의 행보는 밀리의서재가 ‘2026 콘텐츠IP 마켓’ 참가과 함께 글로벌 진출을 확대하는 전략과도 맞물려 있다. 또한, 메타가 인스타그램에서 AI 생성 콘텐츠의 추천 노출을 제한하는 정책을 도입함에 따라, 콘텐츠 제작의 투명성을 확보하고 신뢰도를 높이는 방향으로 나아가고 있다. AI를 활용한 창작 활동 자체를 제한하지 않으면서도, AI 생성 콘텐츠의 제작 사실을 밝히지 않을 경우 추천에 불이익을 주는 정책은 플랫폼의 신뢰도를 유지하고 이용자 혼란을 최소화하기 위한 합리적인 접근이라고 평가된다. 반도체공학회는 CXMT의 4F² D램 기술 경쟁에 대한 우려를 제기하며 3D D램 전환 가능성을 강조하는 가운데, 카카오뱅크는 이러한 기술 변화에 발맞춰 전자서명 인증 사업자 모두에게 새로운 성장 기회를 제공할 수 있는 전자서명 인증 사업 영역 확장을 통해 미래 경쟁력을 강화할 것으로 전망된다.",
+      "source_excerpts": [
+        {
+          "source": "(테크M) 밀리의서재, '2026 콘텐츠IP 마켓' 참가...오리지널 IP 앞세워 글로벌 진출 확대",
+          "summary": "KT밀리의서재가 자체 제작 오리지널 IP를 기반으로 '2026 콘텐츠IP 마켓'에 참가하여 해외 판권 시장 공략을 확대한다.",
+          "url": "https://www.techm.kr/news/articleView.html?idxno=158021"
+        },
+        {
+          "source": "(테크M) [글로벌] AI 제작 여부 숨기면 노출 제한...메타, 인스타그램 추천 정책 개편",
+          "summary": "메타가 인스타그램에서 AI 생성 콘텐츠의 추천 노출을 제한하는 정책을 도입하며 콘텐츠 제작 과정의 투명성을 확보하고 콘텐츠 신뢰도 저하를 방지한다.",
+          "url": "https://www.techm.kr/news/articleView.html?idxno=158033"
+        },
+        {
+          "source": "(테크M) '인증서' 하나로 사업자 업무 해결...카카오뱅크, 사업자 인증 영토 넓힌다",
+          "summary": "카카오뱅크가 사업자 간편인증 서비스를 확대하며 민간 서비스까지 지원 범위를 넓히고 공공기관과의 협력을 통해 서비스 확산 속도를 높인다.",
+          "url": "https://www.techm.kr/news/articleView.html?idxno=158039"
+        }
+      ],
+      "source_urls": [
+        "https://www.techm.kr/news/articleView.html?idxno=158021",
+        "https://www.techm.kr/news/articleView.html?idxno=158033",
+        "https://www.techm.kr/news/articleView.html?idxno=158039"
+      ],
+      "flow_outline": "tech_field_adoption -> debate_tradeoff -> social_impact_esg",
+      "questions": [
+        {
+          "number": 1,
+          "stem": "카카오뱅크가 사업자 간편인증 서비스를 확대하고 전자서명 인증 사업 영역까지 확장하는 전략을 추진하는 배경에는 무엇에 대한 심층적인 분석과 예측이 담겨 있는가?",
+          "box_example": null,
+          "choices": [
+            "① 카카오뱅크의 전자서명 인증 사업 확장 전략은 단순한 사업 확대를 넘어, 반도체 기술 경쟁 심화에 대한 대응책으로 추진되는 핵심적인 전략이다.",
+            "② 카카오뱅크가 사업자 간편인증 서비스를 확대하는 것은 개인사업자의 업무 효율성을 높이기 위한 노력의 일환이며, 이는 국세청과의 연동 서비스 확대와 직접적인 관련이 없다.",
+            "③ 밀리의서재의 글로벌 콘텐츠 IP 시장 진출은 카카오뱅크의 전자금융 서비스 확장에 영향을 미치지 않으며, 오히려 두 사업 영역 간의 중복된 투자 기회로 간주된다.",
+            "④ 반도체공학회의 3D D램 전환 가능성 강조는 카카오뱅크의 전자서명 인증 사업 확장 전략에 아무런 영향을 미치지 않으며, 금융 서비스의 안정성에 대한 우려를 해소하는 데 집중되어 있다.",
+            "⑤ 카카오뱅크의 AI 생성 콘텐츠 추천 제한 정책 도입은 금융 서비스의 투명성을 높이기 위한 노력이며, 이는 전자금융 거래의 안전성을 강화하는 데 기여하지 않는다."
+          ],
+          "answer_indices": [
+            1
+          ],
+          "answer": "① 카카오뱅크의 전자서명 인증 사업 확장 전략은 단순한 사업 확대를 넘어, 반도체 기술 경쟁 심화에 대한 대응책으로 추진되는 핵심적인 전략이다.",
+          "explanation": "정답은 ①번 선택지입니다. 지문에서 카카오뱅크가 반도체공학회의 CXMT 4F² D램 기술 경쟁 우려와 3D D램 전환 가능성 강조에 대한 대응으로 전자서명 인증 사업 영역 확장을 추진하는 배경을 명확하게 설명하고 있습니다. 이는 기술 변화에 대한 예측과 미래 경쟁력 강화를 위한 전략의 일환임을 강조합니다. 다른 선택지들은 지문의 핵심 내용을 왜곡하거나, 관련 없는 정보를 제시하여 오답으로 판단됩니다. ②번은 사업의 근본적인 목적을 잘못 해석하고 있습니다. ③번은 두 사업 영역의 관계를 잘못 연결하고 있습니다. ④번은 지문의 핵심 내용을 부정하고 있습니다. ⑤번은 지문의 내용을 완전히 잘못 해석하고 있습니다.",
+          "num_choices": 5,
+          "num_correct": 1,
+          "answer_index": 1
+        }
+      ],
+      "rubric": [
+        "반도체공학회의 CXMT 관련 언급 포함 여부",
+        "전자서명 인증 사업 확장 전략과의 연관성 평가"
+      ],
+      "is_essay": false,
+      "quiz_id": "quiz_26a47ead96",
+      "topic": "카카오뱅크",
+      "question_type": "csat_passage_set",
+      "storage_mode": "sqlite",
+      "source_display_limit": 3,
+      "design_plan": {
+        "is_essay": false,
+        "display_article_count": 3,
+        "axis": "메커니즘·인과 추론",
+        "angle": "기술 기업의 의사 결정 과정 및 그 결과에 대한 인과 추론 분석",
+        "target_answer_indices": [
+          1
+        ],
+        "reasoning": "이전 문제들이 기업의 사회적 책임 활동이나 기술 도입의 영향력 분석에 집중된 반면, 이번 출제 축은 기술 기업의 의사 결정 과정, 즉 특정 기술 도입이나 정책 결정이 어떤 메커니즘을 통해 발생한 결과에 초점을 맞추고 있습니다. 제공된 자료들은 기술 기업의 전략적 움직임과 관련된 뉴스 기사들로, 이러한 자료들을 활용하여 기술 도입의 인과 관계를 분석하는 문제를 설계할 수 있습니다. 또한, 기존 문제들의 반복을 피하기 위해, 특정 기술 도입의 배경, 결정 과정, 그리고 그 결과에 대한 다양한 관점을 제시하는 3개의 기사를 활용하여 문제 유형을 다양화합니다."
+      },
+      "llm_rule": "",
+      "source_count": 3,
+      "rag_relevance_ok": true,
+      "quality_report": {
+        "passed": true,
+        "score": 0.95,
+        "feedback": "문항 구성 및 해설이 지문 내용과 정확하게 일치하며, 오답 선택지들이 모두 지문의 내용을 왜곡하거나 관련 없는 정보를 포함하고 있어 논리적 모순이 없습니다. 채점 기준 또한 문제 요구에 부합하며 평가 척도가 명확합니다."
+      },
+      "langsmith": {
+        "project_name": "quiz-random_csat_passage_set-52957774",
+        "run_id": "52957774-d54d-4fec-b169-4f9eb20b2f74",
+        "run_name": "quiz_gen_random_csat_passage_set_csat_passage_set",
+        "tags": [
+          "generated",
+          "csat_passage_set",
+          "topic:random_csat_passage_set",
+          "db:sqlite"
+        ],
+        "metadata": {
+          "keyword": null,
+          "topic": "random_csat_passage_set",
+          "storage_mode": "sqlite",
+          "question_type": "csat_passage_set",
+          "num_choices": 5,
+          "num_correct": 1,
+          "llm_rule": "",
+          "langsmith_project": "quiz-random_csat_passage_set-52957774",
+          "langsmith_run_id": "52957774-d54d-4fec-b169-4f9eb20b2f74",
+          "quiz_id": "quiz_26a47ead96",
+          "title": "카카오뱅크 사업자 인증 서비스 확대 및 콘텐츠 IP 시장 동향 분석",
+          "is_essay": false,
+          "source_count": 3
+        },
+        "attempts": 1,
+        "rag_retries": 0,
+        "feedback_logs": [],
+        "rebuttal_logs": []
+      },
+      "saved_at": "2026-12-04T13:51:36.893669"
+    }
+  ],
+  "source_urls": [
+    "https://www.techm.kr/news/articleView.html?idxno=158021",
+    "https://www.techm.kr/news/articleView.html?idxno=158033",
+    "https://www.techm.kr/news/articleView.html?idxno=158039"
+  ]
+}

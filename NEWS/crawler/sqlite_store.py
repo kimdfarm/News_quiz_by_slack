@@ -20,7 +20,14 @@ DEFAULT_SQLITE_PATH = os.getenv(
     os.path.join(DEFAULT_SQLITE_DIR, "news_store.sqlite"),
 )
 
-
+def _to_clean_str(value: Any, default: str = "") -> str:
+    if value is None:
+        return default
+    if isinstance(value, list):
+        parts = [_to_clean_str(v, "") for v in value]
+        joined = ", ".join(p for p in parts if p)
+        return joined if joined else default
+    return str(value).strip() or default
 def _resolve_db_path(db_path: Optional[str] = None) -> str:
     cleaned = (db_path or "").strip()
     target = cleaned if cleaned else DEFAULT_SQLITE_PATH
@@ -213,7 +220,7 @@ def get_existing_urls_sqlite(
 
 
 def _get_or_create_master_id_sq(cur, table: str, name: str) -> int:
-    clean_name = (name or "").strip() or "미분류"
+    clean_name = _to_clean_str(name, "미분류")
     cur.execute(
         f"""
         INSERT INTO {table} (name) VALUES (?)
@@ -303,7 +310,7 @@ def save_news_article_sqlite(
     cur = conn.cursor()
 
     raw = data.get("raw_content", "") or ""
-    summary_facts = (data.get("summary_facts") or "").strip()
+    summary_facts = _to_clean_str(data.get("summary_facts"), "")
     comparison_text = (
         raw.strip() if len(raw.strip()) >= 30 else summary_facts
     )
@@ -315,12 +322,12 @@ def save_news_article_sqlite(
     ).get("embedding")
 
     keywords = data.get("keywords", []) or []
-    title = (data.get("title") or "제목 없음").strip()
+    title = _to_clean_str(data.get("title"), "제목 없음")
     published_at = _normalize_dt_str(data.get("published_at"))
-    author_name = (data.get("author_name") or "기자 미상").strip()
-    author_opinion = (data.get("author_opinion") or "").strip()
-    stance_type = (data.get("stance_type") or "중립").strip()
-    url = (data.get("url") or "").strip()
+    author_name = _to_clean_str(data.get("author_name"), "기자 미상")
+    author_opinion = _to_clean_str(data.get("author_opinion"), "")
+    stance_type = _to_clean_str(data.get("stance_type"), "중립")
+    url = _to_clean_str(data.get("url"), "")
 
     try:
         category_id = _get_or_create_master_id_sq(
@@ -461,7 +468,14 @@ def save_news_article_sqlite(
             return
 
         # 2. 새로운 기사 내용인 경우 -> 이슈 마스터 및 기자 관점 최초 적재
-        i_hash = generate_issue_hash(keywords, title)
+        flat_keywords: List[str] = []
+        for kw in (keywords if isinstance(keywords, list) else [keywords]):
+            if isinstance(kw, list):
+                flat_keywords.extend(str(x).strip() for x in kw if x is not None and str(x).strip())
+            elif kw is not None and str(kw).strip():
+                flat_keywords.append(str(kw).strip())
+        keywords_str = " ".join(flat_keywords)
+        i_hash = generate_issue_hash(keywords_str, title)
         cur.execute(
             """
             INSERT INTO news_issues (

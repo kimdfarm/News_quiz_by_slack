@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
-from slack.quiz_mcp.Quiz_list import expire_active_quiz_list
+from slack.quiz_mcp.uikit.Quiz_list import expire_active_quiz_list
 from slack.news_mcp.rss_data_select_picker_ui import expire_active_data_picker
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -30,13 +30,17 @@ from slack.news_mcp.slack_news_mcp_server import (
     register_slack_news_handlers,
 )
 from slack.quiz_mcp.quiz_news_fetcher import get_recent_news_for_quiz
-from slack.quiz_mcp.delete_ui import expire_active_delete_ui
+from slack.quiz_mcp.uikit.delete_ui import expire_active_delete_ui
 from slack.quiz_mcp.slack_quiz_mcp_server import (
     format_quiz_mcp_response_for_slack,
     get_mcp_quiz_tool,
     handle_thread_quiz_id_only_request,
     invoke_mcp_quiz_tool,
     register_slack_quiz_handlers,
+    _extract_quiz_id_from_text,
+    _bind_channel_quiz,
+        _find_quiz_record,
+        get_core_dbms,
 )
 
 load_dotenv()
@@ -204,7 +208,11 @@ def _try_handle_quiz_request(
         or _extract_quiz_id_from_payload(payload)
         or ""
     ).strip()
-
+    _LIST_ALL_HINTS = ("퀴즈 데이터 조회", "퀴즈 조회", "퀴즈 목록", "저장된 퀴즈")
+    if any(h in user_text for h in _LIST_ALL_HINTS) and "quiz_" not in user_text:
+        routed_args.pop("topic", None)
+        routed_args.pop("quiz_id", None)
+        routed_args.pop("keyword", None)
     if posted_ts and posted_qid and not thread_ts:
         try:
             from slack.quiz_mcp.slack_quiz_mcp_server import get_core_dbms, _find_quiz_record
@@ -218,6 +226,13 @@ def _try_handle_quiz_request(
                 quiz_record=full_rec,
                 thread_ts=posted_ts,
                 channel_id=channel_id,
+            )
+            _bind_channel_quiz(
+                dbms,
+                channel_id=channel_id,
+                quiz_id=posted_qid,
+                topic=str(full_rec.get("topic") or "general"),
+                thread_ts=posted_ts,
             )
         except Exception as exc:
             print(f"[THREAD_BIND_ERR] ts={posted_ts} qid={posted_qid} err={exc}", file=sys.stderr)
@@ -366,6 +381,7 @@ def _try_handle_thread_quiz_only(
     if channel_id:
         try:
             replies = client.conversations_replies(channel=channel_id, ts=thread_ts, limit=30)
+            
             msgs = (replies or {}).get("messages") or []
             chunks = []
             for m in msgs:
@@ -379,6 +395,16 @@ def _try_handle_thread_quiz_only(
             parent_text = "\n".join(chunks)
         except Exception:
             pass
+        if not _extract_quiz_id_from_text(parent_text) and channel_id:
+            try:
+                hist = client.conversations_history(channel=channel_id, limit=15)
+                for hm in (hist or {}).get("messages") or []:
+                    blob = json.dumps(hm, ensure_ascii=False)
+                    if _extract_quiz_id_from_text(blob):
+                        parent_text = f"{parent_text}\n[CHANNEL_RECENT_QUIZ_MSG]\n{blob}"
+                        break
+            except Exception:
+                pass
 
     return handle_thread_quiz_id_only_request(
         client=client,
