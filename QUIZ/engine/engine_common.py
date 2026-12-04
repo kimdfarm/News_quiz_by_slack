@@ -108,12 +108,13 @@ def get_quiz_type_prompt_spec(question_type: Optional[str]) -> Dict[str, Any]:
     key = str(question_type or "multiple_choice").strip()
     return QUIZ_TYPE_PROMPTS.get(key) or QUIZ_TYPE_PROMPTS["multiple_choice"]
 
-class QuizGenState(TypedDict):
+class QuizGenState(TypedDict, total=False):
     user_text: str
     keyword: Optional[str]
     rag_query: Optional[str]
     storage_mode: str
     question_type: Optional[str]
+    data_dict: Optional[Dict[str, Any]]
     num_choices: int
     num_correct: int
     custom_rubric: List[str]

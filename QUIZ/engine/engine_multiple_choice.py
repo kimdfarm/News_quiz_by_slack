@@ -6,79 +6,299 @@ import re
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import numpy as np
+
 from QUIZ.engine.engine_common import (
     KOREAN_ONLY_RULE,
-    MC_KEYWORDS,
     QuizGenState,
     collect_article_urls,
     ensure_korean_question_and_choices,
     extract_json_obj,
 )
+from QUIZ.rag.quiz_semantic_classifier import _embed_normalized
 from QUIZ.types import get_quiz_type_spec
+
+MAX_MULTI_CHOICES = 10
+CIRCLE_NUMS_10 = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩"]
+
+VALID_QUIZ_TYPES = (
+    "ox_quiz",
+    "fill_in_the_blank",
+    "short_answer",
+    "multi_perspective",
+    "essay",
+    "multiple_choice",
+)
+
+TEMPLATE_ANCHORS: Dict[str, List[str]] = {
+    "ox_quiz": [
+        "OX 문제 만들어줘",
+        "참과 거짓을 판별하는 O/X 퀴즈 출제해줘",
+        "진위 여부를 가리는 OX 진위형 문제",
+    ],
+    "fill_in_the_blank": [
+        "빈칸 추론 문제 만들어줘",
+        "문장의 빈칸에 들어갈 알맞은 말을 찾는 퀴즈",
+        "괄호 넣기 빈칸 채우기 문제",
+    ],
+    "short_answer": [
+        "단답형 문제 만들어줘",
+        "핵심 용어나 개념을 짧게 답하는 주관식 퀴즈",
+        "단답으로 적는 문제 출제해줘",
+    ],
+    "multi_perspective": [
+        "관점 비교 문제 만들어줘",
+        "여러 입장과 시각 차이를 비교하는 서술형 퀴즈",
+        "찬반 및 다각도 관점을 대조하는 문제",
+    ],
+    "essay": [
+        "서술형 문제 만들어줘",
+        "원인과 과정을 논리적으로 길게 서술하는 퀴즈",
+        "논술형 주관식 문제 출제해줘",
+    ],
+    "multiple_choice": [
+        "객관식 문제 만들어줘",
+        "보기 선지 중에서 정답을 고르는 퀴즈",
+        "다지선다 및 복수 정답 객관식 문제",
+    ],
+}
+
+_ANCHOR_CACHE: Optional[Tuple[List[str], np.ndarray]] = None
+
+
+def _get_anchor_embeddings() -> Tuple[List[str], np.ndarray]:
+    global _ANCHOR_CACHE
+    if _ANCHOR_CACHE is not None:
+        return _ANCHOR_CACHE
+
+    labels: List[str] = []
+    phrases: List[str] = []
+    for tpl_name, examples in TEMPLATE_ANCHORS.items():
+        for ex in examples:
+            labels.append(tpl_name)
+            phrases.append(ex)
+
+    vecs = _embed_normalized(phrases)
+    _ANCHOR_CACHE = (labels, vecs)
+    return _ANCHOR_CACHE
+
+
+def classify_template_by_embedding(user_text: str) -> Tuple[str, float]:
+    """임베딩 코사인 유사도로 가장 가까운 퀴즈 템플릿과 점수를 반환합니다."""
+    text = (user_text or "").strip()
+    if not text:
+        return "multiple_choice", 0.0
+
+    labels, anchor_vecs = _get_anchor_embeddings()
+    query_vec = _embed_normalized([text])[0]
+    scores = anchor_vecs @ query_vec
+
+    best_by_type: Dict[str, float] = {}
+    for label, score in zip(labels, scores.tolist()):
+        if score > best_by_type.get(label, -1.0):
+            best_by_type[label] = float(score)
+
+    best_type = max(best_by_type, key=best_by_type.get)
+    return best_type, best_by_type[best_type]
+
+
+def detect_quiz_template_type(
+    user_text: str,
+    llm_call_fn: Optional[Callable[[str, int], Optional[str]]] = None,
+    embedding_threshold: float = 0.42,
+) -> str:
+    """사용자 요청에서 퀴즈 템플릿 유형을 판별합니다."""
+    raw = (user_text or "").strip()
+    if not raw:
+        return "multiple_choice"
+
+    low = raw.lower()
+    if re.search(r"\b(?:ox|o\s*/\s*x)\b", low) or any(
+        k in low for k in ("참/거짓", "참 거짓", "진위")
+    ):
+        return "ox_quiz"
+    if any(k in low for k in ("빈칸", "괄호 넣기", "빈칸 추론")):
+        return "fill_in_the_blank"
+    if any(k in low for k in ("단답형", "단답식", "단답")):
+        return "short_answer"
+    if any(k in low for k in ("관점 비교", "다각도", "입장 비교")):
+        return "multi_perspective"
+    if re.search(r"(?:객관식|선지|선택지|다지선다|다답형|사지선다|오지선다|육지선다)", low) or re.search(
+        r"(?:\d{1,2})\s*지\s*선", low
+    ):
+        return "multiple_choice"
+    if any(k in raw for k in ("서술형", "논술형", "주관식")):
+        return "essay"
+
+    emb_type, emb_score = classify_template_by_embedding(raw)
+    if emb_type in VALID_QUIZ_TYPES and emb_score >= embedding_threshold:
+        return emb_type
+
+    if callable(llm_call_fn):
+        prompt = (
+            "사용자 요청에 가장 알맞은 문제 템플릿 1개만 고르세요. JSON만 출력하세요.\n"
+            '- "ox_quiz", "fill_in_the_blank", "short_answer", '
+            '"multi_perspective", "essay", "multiple_choice"\n\n'
+            f"사용자 요청: {raw}\n\n"
+            '출력 형식: {"template": "multiple_choice"}'
+        )
+        try:
+            parsed = extract_json_obj(llm_call_fn(prompt, 250) or "") or {}
+            tpl = str(parsed.get("template") or "").strip()
+            if tpl in VALID_QUIZ_TYPES:
+                return tpl
+        except Exception:
+            pass
+
+    return "multiple_choice"
+
+
+def extract_m_n_hybrid(
+    user_text: str,
+    llm_call_fn: Optional[Callable[[str, int], Optional[str]]] = None,
+    default_n: int = 5,
+    default_m: int = 1,
+    max_choices: int = MAX_MULTI_CHOICES,
+) -> Tuple[int, int]:
+    """규칙/숫자 추출과 LLM 해석을 결합해 (선지 수 N, 정답 수 M)을 반환합니다."""
+    text = (user_text or "").strip()
+    n_val: Optional[int] = None
+    m_val: Optional[int] = None
+
+    if text:
+        m_choice = re.search(r"(\d{1,2})\s*지\s*선(?:\s*다)?", text)
+        m_ans = re.search(
+            r"(\d{1,2})\s*(?:다\s*형|답\s*형|개\s*정답|정답\s*\d*\s*개?)", text
+        )
+        if m_choice:
+            n_val = int(m_choice.group(1))
+        if m_ans:
+            m_val = int(m_ans.group(1))
+
+        if n_val is None:
+            m_opt = re.search(r"(?:선지|보기|선택지)\s*(\d{1,2})\s*개", text)
+            if m_opt:
+                n_val = int(m_opt.group(1))
+
+        needs_llm = (
+            (n_val is None or m_val is None)
+            and any(
+                k in text
+                for k in ("지선", "다형", "다답", "복수", "선지", "보기", "정답")
+            )
+            and callable(llm_call_fn)
+        )
+        if needs_llm:
+            prompt = (
+                "사용자 요청에서 객관식 선지 개수(num_choices)와 정답 개수(num_correct)를 추출하세요.\n"
+                "JSON 객체 1개만 출력하세요.\n"
+                f"- 기본값: num_choices={default_n}, num_correct={default_m}\n"
+                f"- num_choices는 2~{max_choices}, num_correct는 1~(num_choices-1) 범위입니다.\n\n"
+                f"사용자 요청: {text}\n\n"
+                f'출력 형식: {{"num_choices": {n_val or default_n}, "num_correct": {m_val or default_m}}}'
+            )
+            try:
+                parsed = extract_json_obj(llm_call_fn(prompt, 250) or "") or {}
+                if n_val is None and parsed.get("num_choices") is not None:
+                    n_val = int(parsed["num_choices"])
+                if m_val is None and parsed.get("num_correct") is not None:
+                    m_val = int(parsed["num_correct"])
+            except Exception:
+                pass
+
+    final_n = n_val if n_val is not None else default_n
+    final_m = m_val if m_val is not None else default_m
+    return clamp_choice_counts(
+        raw_choices=final_n,
+        raw_correct=final_m,
+        default_n=default_n,
+        default_m=default_m,
+        max_choices=max_choices,
+    )
+
+
+def wants_multiple_choice_hybrid(
+    user_text: str,
+    llm_call_fn: Optional[Callable[[str, int], Optional[str]]] = None,
+    embedding_threshold: float = 0.42,
+) -> bool:
+    """키워드/정규식 + 임베딩 유사도 + LLM을 결합해 객관식 여부를 판별합니다."""
+    text = (user_text or "").strip()
+    if not text:
+        return False
+
+    low = text.lower()
+    non_mc_strong = bool(
+        re.search(r"\b(?:ox|o\s*/\s*x)\b", low)
+    ) or any(
+        k in low
+        for k in (
+            "참/거짓",
+            "참 거짓",
+            "진위",
+            "빈칸",
+            "괄호 넣기",
+            "단답",
+            "관점 비교",
+            "서술형",
+            "논술형",
+            "주관식",
+        )
+    )
+    explicit_mc = bool(
+        re.search(
+            r"(?:객관식|선지|선택지|다지선다|다답형|사지선다|오지선다|육지선다)",
+            low,
+        )
+    ) or bool(re.search(r"(?:\d{1,2})\s*지\s*선", low))
+
+    if explicit_mc:
+        return True
+    if non_mc_strong:
+        return False
+
+    emb_type, emb_score = classify_template_by_embedding(text)
+    if emb_type == "multiple_choice" and emb_score >= embedding_threshold:
+        return True
+    if (
+        emb_type
+        in (
+            "ox_quiz",
+            "fill_in_the_blank",
+            "short_answer",
+            "multi_perspective",
+            "essay",
+        )
+        and emb_score >= embedding_threshold
+    ):
+        return False
+
+    if callable(llm_call_fn):
+        prompt = (
+            "사용자 요청이 선지 선택형 객관식 문제를 원하는지 판단해 JSON 1개만 출력하세요.\n"
+            f"사용자 요청: {text}\n"
+            '출력 형식: {"is_multiple_choice": false}'
+        )
+        try:
+            parsed = extract_json_obj(llm_call_fn(prompt, 200) or "") or {}
+            val = parsed.get("is_multiple_choice")
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                return val.strip().lower() in ("true", "yes", "1", "o")
+        except Exception:
+            pass
+
+    return False
 
 
 def wants_multiple_choice(
     user_text: str,
     llm_call_fn: Optional[Callable[[str, int], Optional[str]]] = None,
 ) -> bool:
-    """사용자 요청이 객관식(선지 선택형) 퀴즈를 원하는지 LLM으로 판단합니다."""
-    text = (user_text or "").strip()
-    if not text or not callable(llm_call_fn):
-        return False
-
-    prompt = (
-        "당신은 퀴즈 요청의 출제 형식을 판별하는 분류기입니다.\n"
-        "사용자 요청을 읽고 객관식(선지 선택형/지선다형) 문제를 원하는지 판단해 "
-        "JSON 객체 1개만 출력하세요.\n"
-        "- 사용자가 객관식, 선지, 지선다, 다지선다, 다답형 등을 원하면 true\n"
-        "- 서술형, 논술형, 단답형, 빈칸형, OX형 등 선지 선택형 객관식이 아니거나 "
-        "명시되지 않으면 false\n\n"
-        f"사용자 요청: {text}\n\n"
-        '출력 형식: {"is_multiple_choice": true}'
-    )
-
-    try:
-        raw = llm_call_fn(prompt, 200)
-        parsed = extract_json_obj(raw or "") or {}
-        val = parsed.get("is_multiple_choice")
-        if isinstance(val, bool):
-            return val
-        if isinstance(val, str):
-            return val.strip().lower() in ("true", "yes", "1", "o")
-    except Exception:
-        pass
-
-    return False
-
-MAX_MULTI_CHOICES = 10
-CIRCLE_NUMS_10 = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩"]
+    return wants_multiple_choice_hybrid(user_text=user_text, llm_call_fn=llm_call_fn)
 
 
-def parse_m_n_from_text(
-    user_text: str,
-    default_m: int = 5,
-    default_n: int = 1,
-) -> Tuple[int, int]:
-    """'7지선 3다형', '8지선다', '10지선 2답형' 등에서 M, N을 추출 (최대 10)."""
-    text = str(user_text or "")
-    m_val = default_m
-    n_val = default_n
-
-    m_match = re.search(r"(\d{1,2})\s*지\s*선", text)
-    if m_match:
-        m_val = int(m_match.group(1))
-
-    n_match = re.search(r"(\d{1,2})\s*다\s*형", text)
-    if n_match:
-        n_val = int(n_match.group(1))
-
-    return clamp_choice_counts(
-        raw_choices=m_val,
-        raw_correct=n_val,
-        default_n=default_m,
-        default_m=default_n,
-        max_choices=MAX_MULTI_CHOICES,
-    )
 def pick_mc_type_name(
     available: Dict[str, Dict[str, Any]], preferred: Optional[str] = None
 ) -> str:
@@ -104,7 +324,7 @@ def clamp_choice_counts(
     default_m: int,
     max_choices: int,
 ) -> Tuple[int, int]:
-    max_n = max(3, int(max_choices or 10))
+    max_n = max(3, min(int(max_choices or MAX_MULTI_CHOICES), MAX_MULTI_CHOICES))
     try:
         n_val = int(raw_choices) if raw_choices is not None else default_n
     except (TypeError, ValueError):
@@ -124,26 +344,25 @@ def parse_n_m_via_plugin(
     spec: Optional[Dict[str, Any]] = None,
     default_n: int = 5,
     default_m: int = 1,
+    llm_call_fn: Optional[Callable[[str, int], Optional[str]]] = None,
 ) -> Tuple[int, int]:
     csat_spec = get_quiz_type_spec("csat_passage_set")
-    active_spec = spec if (spec and callable(spec.get("parse_n_m"))) else csat_spec
     max_n = int(
         (spec or {}).get("max_choices")
         or csat_spec.get("max_choices")
-        or 10
+        or MAX_MULTI_CHOICES
     )
-    parser = active_spec.get("parse_n_m")
-    if callable(parser):
-        parsed_n, parsed_m = parser(
-            user_text, default_n=default_n, default_m=default_m
-        )
-        return clamp_choice_counts(parsed_n, parsed_m, default_n, default_m, max_n)
-    return clamp_choice_counts(default_n, default_m, default_n, default_m, max_n)
+    return extract_m_n_hybrid(
+        user_text=user_text,
+        llm_call_fn=llm_call_fn,
+        default_n=default_n,
+        default_m=default_m,
+        max_choices=max_n,
+    )
 
 
 def pick_random_answer_indices(num_choices: int, num_correct: int) -> List[int]:
-    n_cnt = max(2, int(num_choices or 5))
-    m_cnt = max(1, min(int(num_correct or 1), n_cnt - 1))
+    n_cnt, m_cnt = clamp_choice_counts(num_choices, num_correct, 5, 1, MAX_MULTI_CHOICES)
     return sorted(random.sample(range(1, n_cnt + 1), m_cnt))
 
 
@@ -182,10 +401,7 @@ def has_truncated_or_invalid_choice_text(text: str) -> bool:
 def has_invalid_or_placeholder_choices(choices: Any, expected_n: int) -> bool:
     if not isinstance(choices, list) or len(choices) != expected_n:
         return True
-    for ch in choices:
-        if has_truncated_or_invalid_choice_text(str(ch or "")):
-            return True
-    return False
+    return any(has_truncated_or_invalid_choice_text(str(ch or "")) for ch in choices)
 
 
 def clean_mc_stem(
@@ -206,16 +422,15 @@ def normalize_mc_record(
     num_correct: int = 1,
     topic: str = "",
 ) -> Dict[str, Any]:
+    n_cnt, m_cnt = clamp_choice_counts(num_choices, num_correct, 5, 1, MAX_MULTI_CHOICES)
     if callable(spec.get("normalize_record")):
         norm = spec["normalize_record"](
-            parsed,
-            num_choices=num_choices,
-            num_correct=num_correct,
+            parsed, num_choices=n_cnt, num_correct=m_cnt
         )
     else:
         csat_norm = get_quiz_type_spec("csat_passage_set").get("normalize_record")
         norm = (
-            csat_norm(parsed, num_choices=num_choices, num_correct=num_correct)
+            csat_norm(parsed, num_choices=n_cnt, num_correct=m_cnt)
             if callable(csat_norm)
             else dict(parsed)
         )
@@ -228,13 +443,13 @@ def normalize_mc_record(
         circle_nums = (
             spec.get("circle_nums")
             or get_quiz_type_spec("csat_passage_set").get("circle_nums")
-            or ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩"]
+            or CIRCLE_NUMS_10
         )
         fallback_choices = [
             f"{circle_nums[i]} {topic or '제시 지문'} 핵심 내용에 부합하는 설명({i + 1})이다."
-            for i in range(num_choices)
+            for i in range(n_cnt)
         ]
-        ans_idx_list = pick_random_answer_indices(num_choices, num_correct)
+        ans_idx_list = pick_random_answer_indices(n_cnt, m_cnt)
         first_q.update({
             "number": 1,
             "stem": (
@@ -243,7 +458,7 @@ def normalize_mc_record(
             ),
             "box_example": None,
             "choices": fallback_choices,
-            "num_choices": num_choices,
+            "num_choices": n_cnt,
             "num_correct": len(ans_idx_list),
             "answer_indices": ans_idx_list,
             "answer_index": ans_idx_list[0],

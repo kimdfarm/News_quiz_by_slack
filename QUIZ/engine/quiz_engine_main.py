@@ -34,12 +34,17 @@ from QUIZ.engine.engine_multiple_choice import (
     build_mc_choices_and_finalize,
     clamp_choice_counts,
     clean_mc_stem,
+    detect_quiz_template_type,
     has_truncated_or_invalid_choice_text,
     parse_n_m_via_plugin,
     pick_mc_type_name,
     pick_random_answer_indices,
     wants_multiple_choice,
 )
+from QUIZ.engine.engine_fill_blank import build_fill_blank_and_finalize
+from QUIZ.engine.engine_multi_perspective import build_multi_perspective_and_finalize
+from QUIZ.engine.engine_ox import build_ox_and_finalize
+from QUIZ.engine.engine_short_answer import build_short_answer_and_finalize
 from QUIZ.rag.hybrid_rag_store import get_rag_store, normalize_storage_mode
 from QUIZ.storage.quiz_json_dbms import QuizProjectDBMS, sanitize_topic_filename
 from QUIZ.rag.quiz_semantic_classifier import classify_articles_flow
