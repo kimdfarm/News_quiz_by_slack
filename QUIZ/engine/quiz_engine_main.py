@@ -51,12 +51,28 @@ from QUIZ.rag.quiz_semantic_classifier import classify_articles_flow
 from QUIZ.sources.base import get_active_quiz_source, normalize_source_document
 from QUIZ.types import get_quiz_type_names, get_quiz_type_spec, load_all_quiz_types
 
-from QUIZ.engine.engine_fill_blank import build_fill_blank_and_finalize
-from QUIZ.engine.engine_multi_perspective import build_multi_perspective_and_finalize
-from QUIZ.engine.engine_ox import build_ox_and_finalize
-from QUIZ.engine.engine_short_answer import build_short_answer_and_finalize
 load_all_quiz_types()
 QUIZ_TYPES = get_quiz_type_names()
+
+
+def _build_title_project_name(
+    *,
+    title: Optional[str] = None,
+    topic: Optional[str] = None,
+    quiz_id: Optional[str] = None,
+    fallback: Optional[str] = None,
+) -> str:
+    """퀴즈 title을 최우선으로 사용해 읽기 쉬운 LangSmith project_name을 생성합니다."""
+    raw = (
+        str(title or "").strip()
+        or str(topic or "").strip()
+        or str(quiz_id or "").strip()
+        or str(fallback or "").strip()
+        or "quiz-project"
+    )
+    cleaned = re.sub(r"\s+", "-", raw).strip("-")
+    cleaned = re.sub(r"[^0-9A-Za-z가-힣._-]", "", cleaned)
+    return cleaned[:100] or "quiz-project"
 
 
 def _infer_type_with_llm(
@@ -76,7 +92,7 @@ def _infer_type_with_llm(
 
     if wants_essay(user_text):
         return pick_essay_type_name(available, requested_type)
-    
+
     catalog = [
         {
             "name": k,
@@ -98,6 +114,7 @@ def _infer_type_with_llm(
         return picked
     return pick_mc_type_name(available)
 
+
 def _prettify_topic_from_title(
     current_topic: Optional[str],
     title: Optional[str],
@@ -112,9 +129,9 @@ def _prettify_topic_from_title(
         or clean_topic in {"핵심_쟁점", "핵심 쟁점", "general", "AUTO"}
     )
     if clean_title and is_unfriendly:
-        # 너무 길면 앞부분 핵심 구문 위주로 다듬기
         return clean_title[:40].rstrip(" .,:;·-")
     return clean_topic or clean_title or f"{fallback_type} 퀴즈"
+
 
 def _shrink_articles_randomly(
     articles: List[Dict[str, Any]],
@@ -133,6 +150,7 @@ def _shrink_articles_randomly(
     lower = max(1, min(force_min, upper))
     target_k = random.randint(lower, upper)
     return random.sample(pool, k=target_k)
+
 
 def generate_and_save_quiz_with_graph(
     user_text: str,
@@ -165,14 +183,18 @@ def generate_and_save_quiz_with_graph(
         num_choices, num_correct, parsed_n, parsed_m, max_n
     )
 
-    topic_label = sanitize_topic_filename(keyword or f"random_{resolved_type}")
+    topic_label = sanitize_topic_filename(keyword or resolved_type)
     ls_run_id = str(uuid.uuid4())
-    ls_project = f"quiz-{topic_label}-{ls_run_id[:8]}"
-    ls_run_name = f"quiz_gen_{topic_label}_{resolved_type}"
+    initial_ls_project = _build_title_project_name(
+        title=keyword,
+        topic=topic_label,
+        fallback=resolved_type,
+    )
+    ls_run_name = f"quiz_gen_{initial_ls_project}"[:80]
     ls_tags = ["generated", resolved_type, f"topic:{topic_label}", f"db:{active_mode}"]
 
     os.environ["LANGCHAIN_TRACING_V2"] = "true"
-    os.environ["LANGCHAIN_PROJECT"] = ls_project
+    os.environ["LANGCHAIN_PROJECT"] = initial_ls_project
 
     existing_ctx, existing_stems, used_excerpts_ctx = collect_existing_history(
         dbms=dbms, keyword=keyword, limit=20
@@ -634,7 +656,49 @@ def generate_and_save_quiz_with_graph(
             else ""
         )
 
-        if is_essay:
+        if q_type == "ox_quiz":
+            q_rule = (
+                "OX 퀴즈 1문항을 한국어로 출제하세요.\n"
+                "1. 문항(stem)은 반드시 [배경 지문]에 명시된 사실·주체·행위·결과만"
+                " 바탕으로 참/거짓을 가릴 수 있는 명확한 문장으로 작성하세요.\n"
+                "2. 지문에 없는 목적, 동기, 배경, 외부 평가나 일반론을 임의로"
+                " 덧붙이지 마세요.\n"
+                "3. 거짓(X) 문항을 만들 때는 지문 속 주체·수치·사실·인과관계를"
+                " 지문과 다르게 바꾸되, 지문과 무관한 엉뚱한 이야기를 지어내지"
+                " 마세요.\n"
+                "4. 해설(explanation)에는 지문의 어느 사실·근거로 O 또는 X인지"
+                " 명확히 적으세요."
+            )
+        elif q_type == "fill_in_the_blank":
+            q_rule = (
+                "빈칸 추론 주관식 1문항을 한국어로 출제하세요.\n"
+                "1. 문항(stem)에는 [배경 지문]의 맥락을 바탕으로 핵심 개념·용어·"
+                " 조건·결과가 들어갈 빈칸 `(    )`을 두고 출제하세요.\n"
+                "2. 빈칸의 정답(answer)은 반드시 [배경 지문]에 직접 제시되거나"
+                " 지문 내용만으로 논리적으로 도출 가능한 표현으로 작성하세요.\n"
+                "3. 지문에 없는 외부 사실이나 추측을 정답·해설에 끼워 넣지 말고,"
+                " 해설(explanation)에 지문 근거를 명시하세요."
+            )
+        elif q_type == "short_answer":
+            q_rule = (
+                "단답형 주관식 1문항을 한국어로 출제하세요.\n"
+                "1. 문항(stem)은 [배경 지문]에 명시된 핵심 용어·개념·주체·제도·"
+                " 수치 등을 간결하게 묻도록 작성하세요.\n"
+                "2. 모범 정답(answer)은 지문에 실제로 등장하는 용어·수치·사실에"
+                " 딱 맞게 작성하고, 지문에 없는 내용을 임의로 지어내지 마세요.\n"
+                "3. 해설(explanation)에 지문 내 근거를 간결히 정리하세요."
+            )
+        elif q_type == "multi_perspective":
+            q_rule = (
+                "관점 비교 문항 1개를 한국어로 출제하세요.\n"
+                "1. 반드시 [배경 지문]에 나타난 관점·입장·주체 간 차이나 쟁점만을"
+                " 바탕으로 비교·대조하도록 출제하세요.\n"
+                "2. 지문에 등장하지 않는 제3의 입장이나 외부 주장을 사실처럼"
+                " 지어내지 마세요.\n"
+                "3. 모범 답안(answer)과 해설(explanation)에 지문 속 각 관점의"
+                " 핵심 근거와 차이점을 반영하세요."
+            )
+        elif is_essay:
             q_rule = (
                 "서술형 1문항을 한국어로 출제하세요. 반드시 제공된 [배경 지문]에"
                 " 실제로 등장하는 주체·사건·근거만 바탕으로 문항(stem)을 만들고,"
@@ -904,13 +968,10 @@ def generate_and_save_quiz_with_graph(
             "retry_count": next_retry,
         }
 
-
-
     def node_shrink_articles(state: QuizGenState) -> Dict[str, Any]:
         current_articles = list(state.get("articles") or [])
         shrink_cnt = int(state.get("shrink_retry_count") or 0) + 1
 
-        # 1차 축소: 2개 또는 (현재-1)개 수준으로 랜덤 축소, 2차 이상이면 1~2개 집중 축소
         if shrink_cnt == 1:
             reduced = _shrink_articles_randomly(current_articles, force_min=1, force_max=2)
         else:
@@ -945,8 +1006,6 @@ def generate_and_save_quiz_with_graph(
         articles = list(state.get("articles") or [])
         fb_low = str((state.get("quality_report") or {}).get("feedback") or "").lower()
 
-        # 자료가 2개 이상이고, 산만함/불일치/부족 피드백이 있거나 일반 재시도 한도에 도달한 경우
-        # 자료 개수를 랜덤/임의로 줄여서 지문부터 재생성
         should_shrink = (
             len(articles) > 1
             and shrink_cnt < 2
@@ -961,6 +1020,7 @@ def generate_and_save_quiz_with_graph(
         if retry_cnt >= 2:
             return "done"
         return "retry"
+
     graph = StateGraph(QuizGenState)
     graph.add_node("fetch_rag", node_fetch_rag)
     graph.add_node("judge_relevance", node_judge_relevance)
@@ -1025,7 +1085,7 @@ def generate_and_save_quiz_with_graph(
         "draft_quiz": {},
         "quality_report": {},
         "retry_count": 0,
-        "ls_project": ls_project,
+        "ls_project": initial_ls_project,
     }
 
     ls_metadata = {
@@ -1036,7 +1096,7 @@ def generate_and_save_quiz_with_graph(
         "num_choices": n_cnt,
         "num_correct": m_cnt,
         "llm_rule": llm_rule or "",
-        "langsmith_project": ls_project,
+        "langsmith_project": initial_ls_project,
         "langsmith_run_id": ls_run_id,
     }
 
@@ -1061,6 +1121,16 @@ def generate_and_save_quiz_with_graph(
     quiz_record["topic"] = resolved_topic
     quiz_record["storage_mode"] = active_mode
     quiz_record["quality_report"] = final_state["quality_report"]
+
+    final_ls_project = _build_title_project_name(
+        title=quiz_record.get("title"),
+        topic=resolved_topic,
+        quiz_id=quiz_record.get("quiz_id"),
+        fallback=initial_ls_project,
+    )
+    final_ls_run_name = str(quiz_record.get("title") or ls_run_name).strip()[:80]
+    os.environ["LANGCHAIN_PROJECT"] = final_ls_project
+
     final_articles = final_state.get("articles") or []
     merged_record_urls = list(
         dict.fromkeys(
@@ -1070,12 +1140,14 @@ def generate_and_save_quiz_with_graph(
     )
     quiz_record["source_urls"] = merged_record_urls
     quiz_record["langsmith"] = {
-        "project_name": ls_project,
+        "project_name": final_ls_project,
         "run_id": ls_run_id,
-        "run_name": ls_run_name,
+        "run_name": final_ls_run_name,
         "tags": ls_tags,
         "metadata": {
             **ls_metadata,
+            "topic": resolved_topic,
+            "langsmith_project": final_ls_project,
             "quiz_id": quiz_record.get("quiz_id"),
             "title": quiz_record.get("title"),
             "is_essay": bool(quiz_record.get("is_essay")),
@@ -1093,7 +1165,7 @@ def generate_and_save_quiz_with_graph(
         return {
             "quiz_record": quiz_record,
             "saved_path": "",
-            "ls_project": ls_project,
+            "ls_project": final_ls_project,
             "articles": [],
             "aborted": True,
         }
@@ -1102,7 +1174,7 @@ def generate_and_save_quiz_with_graph(
     result: Dict[str, Any] = {
         "quiz_record": quiz_record,
         "saved_path": saved_path,
-        "ls_project": ls_project,
+        "ls_project": final_ls_project,
         "articles": final_articles,
         "aborted": False,
     }
@@ -1118,6 +1190,18 @@ def generate_and_save_quiz_with_graph(
             q_type=resolved_type,
             retitle_to_own_file=retitle_to_own_file,
         )
+        post_rec = result.get("quiz_record") if isinstance(result, dict) else None
+        if isinstance(post_rec, dict):
+            synced_project = _build_title_project_name(
+                title=post_rec.get("title"),
+                topic=post_rec.get("topic"),
+                quiz_id=post_rec.get("quiz_id"),
+                fallback=final_ls_project,
+            )
+            post_rec.setdefault("langsmith", {})["project_name"] = synced_project
+            post_rec["langsmith"]["run_name"] = str(post_rec.get("title") or final_ls_run_name).strip()[:80]
+            post_rec["langsmith"].setdefault("metadata", {})["langsmith_project"] = synced_project
+            result["ls_project"] = synced_project
     return result
 
 
@@ -1139,8 +1223,6 @@ def regenerate_quiz_from_record(
     topic = source_quiz.get("topic") or "general"
     topic_label = sanitize_topic_filename(topic)
     ls_run_id = str(uuid.uuid4())
-    ls_project = f"quiz-{topic_label}-{ls_run_id[:8]}"
-    ls_run_name = f"quiz_regen_{topic_label}"
     ls_tags = ["regenerated", f"topic:{topic_label}", f"db:{active_mode}"]
 
     want_essay = target_format == "essay" or (
@@ -1279,6 +1361,14 @@ def regenerate_quiz_from_record(
             llm_call_fn=llm_call_fn,
         )
 
+    ls_project = _build_title_project_name(
+        title=parsed.get("title") or source_quiz.get("title"),
+        topic=topic,
+        fallback=topic_label,
+    )
+    ls_run_name = str(parsed.get("title") or f"quiz_regen_{topic_label}").strip()[:80]
+    os.environ["LANGCHAIN_PROJECT"] = ls_project
+
     parsed.update({
         "quiz_id": f"quiz_{uuid.uuid4().hex[:10]}",
         "topic": topic,
@@ -1308,6 +1398,7 @@ def regenerate_quiz_from_record(
             "tags": ls_tags,
             "metadata": {
                 "topic": topic,
+                "title": parsed.get("title"),
                 "storage_mode": active_mode,
                 "question_type": resolved_type,
                 "num_choices": n_cnt,

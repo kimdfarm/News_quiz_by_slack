@@ -1,0 +1,66 @@
+{
+  "schema_version": "1.0",
+  "quiz_id": "quiz_e9deac40b9",
+  "grading_mode": "auto",
+  "created_at": "2026-12-04T13:33:03.074866+00:00",
+  "updated_at": "2026-12-04T13:34:06.768438+00:00",
+  "messages": [
+    {
+      "message_id": "msg_633b9a0a",
+      "quiz_id": "quiz_e9deac40b9",
+      "thread_ts": "1796389304.530049",
+      "channel_id": "C0C5QEAQYBH",
+      "user_id": "U0C2RC7CHH8",
+      "user_answer": "자금조달 해결",
+      "selected_indices": [],
+      "message_text": "[UI 주관식/서술형 제출] 자금조달 해결",
+      "submitted_at": "2026-12-04T13:33:03.074866+00:00",
+      "graded": true,
+      "evaluation": {
+        "status": "ok",
+        "mode": "essay",
+        "user_id": "U0C2RC7CHH8",
+        "evaluation": {
+          "score": 60,
+          "max_score": 100,
+          "summary_feedback": "응답은 지문에 제시된 정보와 일치하지 않으며, 문제의 핵심을 정확히 파악하지 못했습니다. 지문에서 ABFI 플랫폼의 핵심 요소는 ‘실물자산의 계약부터 회수까지 전 과정을 데이터로 검증’하는 것이라고 명확하게 언급하고 있습니다. 응답은 ‘자금조달 해결’이라는 모호한 답변으로, 지문 정보와 관련이 없습니다. 정확한 정보를 제시하고, 지문의 핵심 내용을 요약하는 능력이 필요합니다.",
+          "strengths": [
+            "지문에서 제시된 ABFI 플랫폼의 특징에 대한 기본적인 이해를 보여줌"
+          ],
+          "improvements": [
+            "지문에서 제시된 ABFI 플랫폼의 핵심 기능을 정확하게 파악하고 요약하는 능력을 향상해야 함"
+          ],
+          "rubric_breakdown": [
+            {
+              "criterion": "핵심 정보 파악",
+              "earned": 15,
+              "possible": 30,
+              "comment": "지문에서 ABFI 플랫폼의 핵심 기능(실물자산 데이터 검증)을 정확히 파악하지 못함"
+            },
+            {
+              "criterion": "정확한 정보 제시",
+              "earned": 20,
+              "possible": 30,
+              "comment": "지문 정보와 일치하지 않는 ‘자금조달 해결’이라는 모호한 답변을 제시함"
+            },
+            {
+              "criterion": "요약 능력",
+              "earned": 25,
+              "possible": 30,
+              "comment": "지문의 핵심 내용을 요약하는 능력이 부족함"
+            },
+            {
+              "criterion": "문장 구성 및 명확성",
+              "earned": 20,
+              "possible": 30,
+              "comment": "답변 내용이 명확하지 않고, 문장 구성이 어색함"
+            }
+          ],
+          "model_answer": "실물자산의 계약부터 회수까지 전 과정의 데이터 검증",
+          "explanation": "지문에서 ‘ABFI’ 플랫폼은 ‘로봇, 장비, 모빌리티 등 실물자산의 계약부터 회수까지 전 과정을 데이터로 검증’하여 금융 인프라로서의 잠재력을 보여준다고 명시하고 있다."
+        }
+      },
+      "graded_at": "2026-12-04T13:34:06.767431+00:00"
+    }
+  ]
+}

@@ -45,9 +45,9 @@ def normalize_ox_record(parsed: Dict[str, Any], topic: str = "") -> Dict[str, An
             continue
 
     answer_raw = str(first_q.get("answer") or parsed.get("answer") or "").strip().upper()
-    if answer_raw.startswith("X"):
+    if answer_raw.startswith(("X", "거짓", "FALSE", "F", "2")):
         ans_idx = 2
-    elif answer_raw.startswith("O"):
+    elif answer_raw.startswith(("O", "참", "TRUE", "T", "1")):
         ans_idx = 1
 
     stem = str(first_q.get("stem") or parsed.get("stem") or "").strip()
@@ -77,7 +77,6 @@ def normalize_ox_record(parsed: Dict[str, Any], topic: str = "") -> Dict[str, An
     parsed["question_type"] = "ox_quiz"
     parsed["is_essay"] = False
     return parsed
-
 
 def build_ox_and_finalize(
     state: QuizGenState,

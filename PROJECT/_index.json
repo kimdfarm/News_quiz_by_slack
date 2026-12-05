@@ -125,6 +125,30 @@
       "topic": "직접입력자료_1",
       "file": "직접입력자료_1.json",
       "channel_id": "C0C5QEAQYBH"
+    },
+    "1796384711.866129": {
+      "quiz_id": "quiz_bfe21953a1",
+      "topic": "인스타그램",
+      "file": "인스타그램.json",
+      "channel_id": "C0C5QEAQYBH"
+    },
+    "1796389304.530049": {
+      "quiz_id": "quiz_e9deac40b9",
+      "topic": "확대",
+      "file": "확대.json",
+      "channel_id": "C0C5QEAQYBH"
+    },
+    "1796394214.961159": {
+      "quiz_id": "quiz_65b25dce04",
+      "topic": "디지털",
+      "file": "디지털.json",
+      "channel_id": "C0C5QEAQYBH"
+    },
+    "1796446455.499499": {
+      "quiz_id": "quiz_45bc0636c0",
+      "topic": "디지털",
+      "file": "디지털.json",
+      "channel_id": "C0C5QEAQYBH"
     }
   },
   "quizzes": {
@@ -181,15 +205,57 @@
       "file": "직접입력자료_1.json",
       "question_type": "ox_quiz",
       "langsmith_project": "quiz-직접입력자료_1-f70d68c0"
+    },
+    "quiz_bfe21953a1": {
+      "topic": "인스타그램",
+      "file": "인스타그램.json",
+      "question_type": "ox_quiz",
+      "langsmith_project": "quiz-random_ox_quiz-4099e656"
+    },
+    "quiz_e9deac40b9": {
+      "topic": "확대",
+      "file": "확대.json",
+      "question_type": "short_answer",
+      "langsmith_project": "확대-기술-발전과-사회적-영향--데이터-기반-금융-콘텐츠-IP-시장-디지털-자산-보안"
+    },
+    "quiz_65b25dce04": {
+      "topic": "디지털",
+      "file": "디지털.json",
+      "question_type": "ox_quiz",
+      "langsmith_project": "디지털-기술-및-산업-동향-분석"
+    },
+    "quiz_45bc0636c0": {
+      "topic": "디지털",
+      "file": "디지털.json",
+      "question_type": "multi_perspective",
+      "langsmith_project": "디지털-기술-혁신과-기업-전략-변화-분석"
+    },
+    "quiz_b8e9c9ceba": {
+      "topic": "디지털",
+      "file": "디지털.json",
+      "question_type": "ox_quiz",
+      "langsmith_project": "디지털-기술-변화에-따른-기업-전략-변화-분석"
+    },
+    "quiz_3a92facdda": {
+      "topic": "디지털",
+      "file": "디지털.json",
+      "question_type": "csat_passage_set",
+      "langsmith_project": "디지털-기술-변화에-따른-기업-전략의-새로운-방향"
+    },
+    "quiz_e3d74830cf": {
+      "topic": "IT",
+      "file": "IT.json",
+      "question_type": "csat_passage_set",
+      "langsmith_project": "IT-분석-과제"
     }
   },
   "channels": {
     "C0C5QEAQYBH": {
       "channel_id": "C0C5QEAQYBH",
-      "quiz_id": "quiz_17915a8018",
-      "topic": "직접입력자료_1",
-      "latest_thread_ts": "1796361183.958629",
-      "updated_at": "2026-12-04T05:13:19.105004+00:00"
+      "quiz_id": "quiz_45bc0636c0",
+      "topic": "디지털",
+      "latest_thread_ts": "1796446455.499499",
+      "updated_at": "2026-12-05T05:02:44.066923+00:00"
     }
   }
 }

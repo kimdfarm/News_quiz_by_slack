@@ -21,14 +21,15 @@ News_quiz_by_slack/
 │   │   └── storage_file_ops.py         # 첨부파일(.sqlite/.json) 검증 및 중복 필터 적재
 │   └── quiz_mcp/
 │       ├── __init__.py
-│       ├── index_submissions.py        # 스레드/채널 인덱스 관리 및 제출 이력·채점 해설
+│       ├── index_submissions.py        # 스레드/채널 인덱스 관리, 제출 이력·채점 해설 및 title 기반 트레이싱 연동
+│       ├── langsmith_feedback.py       # title 기반 LangSmith 프로젝트명 생성·트레이싱·피드백·데이터셋 기록
 │       ├── quiz_news_fetcher.py        # 퀴즈 생성용 뉴스 기사 조회·수집 연계
 │       ├── quiz_tools.py               # 퀴즈 생성·RAG·조회·삭제·번들 도구 및 포맷터
 │       ├── registry.py                 # MCP 도구 레지스트리 매핑 및 디스패처
 │       ├── runtime.py                  # LLM 호출기, DBMS 해석, 임베딩 유사도 매칭
 │       ├── slack_handlers.py           # Slack Bolt 퀴즈 액션 및 주관식 모달 핸들러
 │       ├── slack_quiz_mcp_server.py    # Slack 퀴즈 MCP 서버 경량 진입점
-│       ├── thread_quiz_tools.py        # 스레드 전용 퀴즈 재작성·피드백·비평·채점 도구
+│       ├── thread_quiz_tools.py        # 스레드 도구 실행, 결과 조회 키워드 fallback 및 피드백/비평 title 연계
 │       └── uikit/
 │           ├── delete_ui.py            # 퀴즈 삭제 확인/선택 인터랙티브 UI
 │           ├── Quiz_list.py            # 저장된 퀴즈 목록 조회·선택 UI
@@ -45,7 +46,7 @@ News_quiz_by_slack/
 │   │   ├── engine_multiple_choice.py   # 객관식 선지·정답 수 처리 및 검증
 │   │   ├── engine_ox.py                # OX 문항 생성·정규화
 │   │   ├── engine_short_answer.py      # 단답형 문항 생성·정규화
-│   │   └── quiz_engine_main.py         # LangGraph 퀴즈 생성 그래프·재생성 진입점
+│   │   └── quiz_engine_main.py         # LangGraph 생성/재생성 및 title 기반 LangSmith project_name·run_name 동기화
 │   ├── mcp/
 │   │   └── quiz_mcp_server.py          # FastMCP 기반 Core QUIZ MCP 서버
 │   ├── rag/
@@ -53,7 +54,7 @@ News_quiz_by_slack/
 │   │   └── quiz_semantic_classifier.py # 지문 흐름 분류 및 스레드 의도·반박 분류기
 │   ├── router/
 │   │   ├── quiz_tool_router.py         # 자연어 요청 -> QUIZ 도구/인자 라우팅
-│   │   └── thread_quiz_router.py       # 스레드 전용 요청 -> thread_* 도구 라우팅
+│   │   └── thread_quiz_router.py       # 스레드 채점 결과 조회·오타(체점 결과 등) 포함 라우팅
 │   ├── sources/
 │   │   ├── __init__.py
 │   │   └── base.py                     # QuizSourceProvider 규약 및 소스 레지스트리
