@@ -189,12 +189,11 @@ def _try_handle_quiz_request(
         say_kwargs["thread_ts"] = thread_ts
     try:
         resp = say(**say_kwargs)
-        print(f"[SLACK_SAY_OK] tool={routed_tool} ts={resp.get('ts') if isinstance(resp, dict) else resp}", file=sys.stderr)
-    except Exception as exc:
-        print(f"[SLACK_SAY_ERR] tool={routed_tool} err={exc}", file=sys.stderr)
+    except Exception:
         say_kwargs.pop("blocks", None)
         say(**say_kwargs)
-    # slack_llm_bot.py (_try_handle_quiz_request 내부 say(**say_kwargs) 성공 직후)
+        resp = None
+
     posted_ts = str(
         resp.get("ts")
         if isinstance(resp, dict)
@@ -234,8 +233,8 @@ def _try_handle_quiz_request(
                 topic=str(full_rec.get("topic") or "general"),
                 thread_ts=posted_ts,
             )
-        except Exception as exc:
-            print(f"[THREAD_BIND_ERR] ts={posted_ts} qid={posted_qid} err={exc}", file=sys.stderr)
+        except Exception:
+            pass
 
     
     

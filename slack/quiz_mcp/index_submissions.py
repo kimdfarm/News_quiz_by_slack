@@ -287,6 +287,7 @@ def synthesize_llm_grading_explanation(
             user_answer=user_answer or "",
             explanation_text=llm_out,
             raw_eval=raw_eval,
+            quiz_record=rec,
         )
 
     ans_label = ", ".join(str(x) for x in (first_q.get("answer_indices") or [])) or str(first_q.get("answer") or "확인 필요")

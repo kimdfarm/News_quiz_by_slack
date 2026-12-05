@@ -732,13 +732,25 @@ def register_quiz_list_handlers(
             "get_quiz_detail",
             {"quiz_id": qid, "topic": meta.get("topic")},
         )
-        formatted = format_response_fn("get_quiz_detail", payload)
-        loaded = _normalize_loaded_quiz_response(formatted)
 
-        say_kwargs: Dict[str, Any] = {
-            "channel": channel_id,
-            "text": loaded.get("text") or "[저장된 퀴즈 불러옴]",
-        }
-        if loaded.get("blocks"):
-            say_kwargs["blocks"] = loaded["blocks"]
-        client.chat_postMessage(**say_kwargs)
+        # 메인 카드 게시 + main_ts 저장을 동기화 스토어에 일임
+        try:
+            from main_quiz_card_sync import post_main_quiz_card
+
+            post_main_quiz_card(
+                client=client,
+                channel_id=channel_id,
+                quiz_or_payload=payload,
+                tool_name="get_quiz_detail",
+                is_loaded_from_saved=True,
+            )
+        except Exception:
+            formatted = format_response_fn("get_quiz_detail", payload)
+            loaded = _normalize_loaded_quiz_response(formatted)
+            say_kwargs: Dict[str, Any] = {
+                "channel": channel_id,
+                "text": loaded.get("text") or "[저장된 퀴즈 불러옴]",
+            }
+            if loaded.get("blocks"):
+                say_kwargs["blocks"] = loaded["blocks"]
+            client.chat_postMessage(**say_kwargs)

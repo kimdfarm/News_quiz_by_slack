@@ -29,8 +29,10 @@ from slack.quiz_mcp.index_submissions import (
     thread_submission_file_path,
     write_thread_submissions_doc,
 )
+from slack.quiz_mcp.runtime import default_llm_call
 from slack.quiz_mcp.quiz_tools import core_mcp, evaluate_submitted_quiz
 from slack.quiz_mcp.runtime import default_llm_call, find_quiz_record, get_core_dbms, log_stderr
+from slack.quiz_mcp.uikit.main_quiz_card_sync import MAIN_QUIZ_CARD_STORE, sync_rewritten_main_quiz_card
 
 
 def post_thread_quiz_id_reply(
@@ -59,7 +61,7 @@ def post_thread_quiz_id_reply(
 @core_mcp.tool()
 def thread_rewrite_quiz(
     thread_ts: str,
-    instruction: str,
+    instruction: Optional[str] = None,
     channel_id: Optional[str] = None,
     quiz_id: Optional[str] = None,
     parent_message_text: Optional[str] = None,
@@ -68,6 +70,7 @@ def thread_rewrite_quiz(
     num_choices: Optional[int] = None,
     num_correct: Optional[int] = None,
     topic: Optional[str] = None,
+    user_text: Optional[str] = None,
 ) -> Dict[str, Any]:
     ctx = resolve_thread_quiz_context(
         thread_ts=thread_ts, channel_id=channel_id, quiz_id=quiz_id,
@@ -76,6 +79,16 @@ def thread_rewrite_quiz(
     if not ctx.get("allowed"):
         return {"ok": False, "thread_only": True, **ctx}
 
+    effective_instruction = str(
+        instruction or user_text or parent_message_text or ""
+    ).strip()
+    if not effective_instruction:
+        return {
+            "ok": False,
+            "thread_only": True,
+            "error": "재작성 지시사항(instruction)이 비어 있습니다.",
+        }
+
     dbms: QuizProjectDBMS = ctx["dbms"]
     source_quiz: Dict[str, Any] = ctx["quiz_record"]
     qid: str = ctx["quiz_id"]
@@ -83,7 +96,7 @@ def thread_rewrite_quiz(
 
     regen = regenerate_quiz_from_record(
         source_quiz=source_quiz,
-        user_text=instruction,
+        user_text=effective_instruction,
         llm_call_fn=default_llm_call,
         dbms=dbms,
         target_format=target_format or question_type,
@@ -91,7 +104,20 @@ def thread_rewrite_quiz(
         num_correct=num_correct,
         storage_mode=mode,
     )
-    return {"ok": True, "thread_only": True, "quiz_id": qid, "thread_ts": thread_ts, "result": regen}
+    new_qid = str(
+        (regen or {}).get("quiz_id")
+        or (((regen or {}).get("quiz_record") or {}).get("quiz_id"))
+        or qid
+    ).strip()
+    return {
+        "ok": True,
+        "thread_only": True,
+        "quiz_id": qid,
+        "old_quiz_id": qid,
+        "new_quiz_id": new_qid,
+        "thread_ts": thread_ts,
+        "result": regen,
+    }
 
 
 @core_mcp.tool()
@@ -159,10 +185,10 @@ def thread_feedback_quiz(
     dbms.save_quiz(topic=str(rec.get("topic") or "general"), quiz_record=rec, thread_ts=thread_ts, channel_id=channel_id)
     feedback_key = "rebuttal" if argument else "user_feedback"
     comment_txt = (
-    str(parsed.get("logical_rebuttal") or parsed.get("summary") or "").strip()
-    or argument
-    or "문항 피드백"
-)
+        str(parsed.get("logical_rebuttal") or parsed.get("summary") or "").strip()
+        or argument
+        or "문항 피드백"
+    )
     record_quiz_feedback_to_langsmith(
         key=feedback_key,
         comment=comment_txt,
@@ -170,7 +196,13 @@ def thread_feedback_quiz(
         user_id=user_id,
         channel_id=str(channel_id or ""),
         thread_ts=thread_ts,
-        extra_metadata={"rebuttal_text": argument, "rebuttal_verdict": parsed.get("rebuttal_verdict")},
+        quiz_record=rec,
+        extra_metadata={
+            "topic": rec.get("topic") or "",
+            "quiz_title": rec.get("title") or "",
+            "rebuttal_text": argument,
+            "rebuttal_verdict": parsed.get("rebuttal_verdict"),
+        },
     )
     append_feedback_example_to_langsmith_dataset(
         feedback_type=feedback_key,
@@ -218,7 +250,12 @@ def thread_critique_quiz(
         user_id=user_id,
         channel_id=str(channel_id or ""),
         thread_ts=thread_ts,
-        extra_metadata={"critique_angle": msg},
+        quiz_record=rec,
+        extra_metadata={
+            "topic": rec.get("topic") or "",
+            "quiz_title": rec.get("title") or "",
+            "critique_angle": msg,
+        },
     )
     append_feedback_example_to_langsmith_dataset(
         feedback_type="critique",
@@ -722,6 +759,15 @@ def invoke_thread_quiz_id_tool(
     if parent_message_text:
         call_args.setdefault("parent_message_text", parent_message_text)
 
+    if tool_name in ("thread_rewrite_quiz", "rewrite_quiz_by_id") and not str(
+        call_args.get("instruction") or ""
+    ).strip():
+        fallback_inst = str(
+            call_args.get("user_text") or parent_message_text or ""
+        ).strip()
+        if fallback_inst:
+            call_args["instruction"] = fallback_inst
+
     sig = inspect.signature(fn)
     allowed = set(sig.parameters.keys())
     filtered = {k: v for k, v in call_args.items() if k in allowed}
@@ -780,10 +826,16 @@ def format_thread_quiz_id_reply(quiz_id: str, tool_name: str, exec_res: Dict[str
         crit = res.get("critique") or {}
         body_txt = crit.get("raw_reply") or crit.get("critique") or json.dumps(crit, ensure_ascii=False)
         return f"🧐 **[`{quiz_id}`] 스레드 비평**\n{body_txt}"
-    if tool_name == "thread_rewrite_quiz":
+    if tool_name in ("thread_rewrite_quiz", "rewrite_quiz_by_id"):
         regen = res.get("result") or {}
-        new_qid = regen.get("quiz_id") or quiz_id
+        new_qid = (
+            res.get("new_quiz_id")
+            or regen.get("quiz_id")
+            or ((regen.get("quiz_record") or {}).get("quiz_id"))
+            or quiz_id
+        )
         return f"♻️ **[`{quiz_id}` → `{new_qid}`] 스레드 문항 재작성 완료**"
+
     return f"✅ **[`{quiz_id}` / `{tool_name}`]** 완료"
 
 
@@ -811,7 +863,11 @@ def handle_thread_quiz_id_only_request(
         )
         return True
 
-    qid = ctx["quiz_id"]
+    qid = (
+        MAIN_QUIZ_CARD_STORE.get_active_quiz_id(channel_id=channel_id, thread_ts=ts)
+        or str(quiz_id or "").strip()
+        or ctx["quiz_id"]
+    )
     clean_text = re.sub(r"<@[A-Z0-9_]+>", "", str(user_text or "")).strip()
     routed = route_thread_quiz_tool(
         user_text=clean_text,
@@ -824,25 +880,59 @@ def handle_thread_quiz_id_only_request(
         },
     )
 
+    log_stderr(
+        f"[THREAD_QUIZ][START] channel={channel_id} thread_ts={ts} qid={qid} text={clean_text!r}"
+    )
     tool_name = str((routed or {}).get("tool") or "").strip()
     if not tool_name or tool_name == "none":
-        post_thread_quiz_id_reply(
-            client=client, channel_id=channel_id, thread_ts=ts,
-            text=f"ℹ️ [`{qid}`] 요청에 맞는 스레드 퀴즈 도구를 선택하지 못했습니다.",
-        )
-        return True
+        if any(k in clean_text for k in ("채점", "체점", "결과", "점수", "정답", "오답", "평가")):
+            routed = {
+                "tool": "grade_pending_submissions_by_id",
+                "include_already_graded": True,
+                "user_text": clean_text,
+            }
+            tool_name = "grade_pending_submissions_by_id"
+            log_stderr(f"[THREAD_QUIZ][FALLBACK] -> {tool_name}")
+        else:
+            log_stderr(f"[THREAD_QUIZ][MISS] qid={qid} text={clean_text!r}")
+            post_thread_quiz_id_reply(
+                client=client, channel_id=channel_id, thread_ts=ts,
+                text=f"ℹ️ [`{qid}`] 요청에 맞는 스레드 퀴즈 도구를 선택하지 못했습니다.",
+            )
+            return True
 
     call_args = dict(routed or {})
     call_args.pop("tool", None)
+    call_args.pop("_rag_top_k_tools", None)
     call_args.setdefault("thread_ts", ts)
     call_args.setdefault("channel_id", channel_id)
     call_args.setdefault("quiz_id", qid)
     call_args.setdefault("user_id", user_id or "learner")
     call_args.setdefault("parent_message_text", parent_message_text or "")
+    call_args.setdefault("user_text", clean_text)
 
+    log_stderr(f"[THREAD_QUIZ][EXEC] tool={tool_name} args={list(call_args.keys())}")
     exec_res = invoke_thread_quiz_id_tool(
         tool_name, call_args, thread_ts=ts, channel_id=channel_id, parent_message_text=parent_message_text,
     )
-    reply_text = format_thread_quiz_id_reply(qid, tool_name, exec_res)
+    log_stderr(f"[THREAD_QUIZ][DONE] tool={tool_name} ok={exec_res.get('ok')}")
+
+    effective_qid = qid
+    if tool_name in ("thread_rewrite_quiz", "rewrite_quiz_by_id") and exec_res.get("ok"):
+        tool_payload = exec_res.get("result") or {}
+        regen_payload = tool_payload.get("result") if isinstance(tool_payload.get("result"), dict) else tool_payload
+        sync_res = sync_rewritten_main_quiz_card(
+            client=client,
+            channel_id=channel_id,
+            regen_result=regen_payload,
+            old_quiz_id=qid,
+            thread_ts=ts,
+            post_thread_notice=False,
+        )
+        log_stderr(f"[THREAD_QUIZ][SYNC] sync_res={json.dumps(sync_res, ensure_ascii=False, default=str)}")
+        if sync_res.get("new_quiz_id"):
+            effective_qid = str(sync_res["new_quiz_id"])
+
+    reply_text = format_thread_quiz_id_reply(effective_qid, tool_name, exec_res)
     post_thread_quiz_id_reply(client=client, channel_id=channel_id, thread_ts=ts, text=reply_text)
     return True

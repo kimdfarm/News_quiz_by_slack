@@ -206,7 +206,7 @@ def register_slack_quiz_handlers(bolt_app: App) -> None:
         if channel_id:
             client.chat_postMessage(
                 channel=channel_id, thread_ts=thread_ts or None,
-                text=f"⭕/❌ *{selected_label}* 답안이 제출되었습니다.",
+                text=f"⭕/❌ 답안이 제출되었습니다.",
             )
 
     @bolt_app.action("quiz_multi_choice_select")
